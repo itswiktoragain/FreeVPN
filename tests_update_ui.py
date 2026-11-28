@@ -21,7 +21,12 @@ with tempfile.TemporaryDirectory() as d:
         for width,height in ((440,850),(440,560)):
             page=browser.new_page(viewport={'width':width,'height':height})
             errors=[]; page.on('pageerror',lambda e: errors.append(str(e)))
-            page.set_content(doc); page.wait_for_selector('#update-dialog[open]')
+            page.set_content(doc)
+            try:
+                page.wait_for_selector('#update-dialog[open]',timeout=10000)
+            except Exception:
+                raise AssertionError('Update dialog did not open. Browser JavaScript errors: '+repr(errors))
+            assert not errors,errors
             b=page.locator('#update-dialog').bounding_box()
             assert b and all(abs(x-y)<1 for x,y in zip((b['x'],b['y'],b['width'],b['height']),(0,0,width,height))),b
             assert page.locator('#update-current').inner_text()=='1.3'
