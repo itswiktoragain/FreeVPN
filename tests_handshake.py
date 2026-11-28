@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix='freevpn-handshake-') as d:
         command('openssl','req','-newkey','rsa:2048','-nodes','-subj','/CN=FreeVPN Test '+role,'-keyout',role+'.key','-out',role+'.csr')
         (root/(role+'.ext')).write_text('basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage='+('serverAuth' if role=='server' else 'clientAuth')+'\n')
         command('openssl','x509','-req','-in',role+'.csr','-CA','ca.crt','-CAkey','ca.key','-CAcreateserial','-days','1','-sha256','-extfile',role+'.ext','-out',role+'.crt')
-    (root/'auth.sh').write_text('#!/bin/sh\n[ "$username" = vpn ] && [ "$password" = vpn ]\n')
+    (root/'auth.sh').write_text('#!/bin/sh\n{ IFS= read -r user; IFS= read -r pass; } < "$1"\n[ "$user" = vpn ] && [ "$pass" = vpn ]\n')
     (root/'auth.sh').chmod(0o700)
     (root/'credentials').write_text('vpn\nvpn\n')
     (root/'credentials').chmod(0o600)
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix='freevpn-handshake-') as d:
     for number,method in enumerate(('certificate','guest')):
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s: s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
         server_config='local 127.0.0.1\nport '+str(port)+'\nproto udp4\ndev fvtestserver\ndev-type tun\nserver 10.77.0.0 255.255.255.0\nca ca.crt\ncert server.crt\nkey server.key\ndh none\nkeepalive 5 20\ndata-ciphers AES-128-GCM:AES-256-GCM\nallow-compression no\ntls-version-min 1.2\nverb 3\n'
-        if method=='guest': server_config+='verify-client-cert none\nscript-security 2\nauth-user-pass-verify '+str(root/'auth.sh')+' via-env\n'
+        if method=='guest': server_config+='verify-client-cert none\nscript-security 2\nauth-user-pass-verify '+str(root/'auth.sh')+' via-file\n'
         else: server_config+='verify-client-cert require\n'
         (root/'server.conf').write_text(server_config)
         slog=root/('server-'+method+'.log')
@@ -60,7 +60,9 @@ with tempfile.TemporaryDirectory(prefix='freevpn-handshake-') as d:
             clog=root/('client-'+method+'.log')
             client=subprocess.Popen([str(engine),'--config','client.conf','--log',str(clog)])
             try:
-                log=wait_log(client,clog,'Initialization Sequence Completed')
+                try: log=wait_log(client,clog,'Initialization Sequence Completed')
+                except Exception:
+                    print('Server diagnostics:\n'+slog.read_text(errors='replace')[-6000:],flush=True); raise
                 assert openvpn_failure(log) is None,log
                 assert re.search(r"Data Channel: cipher 'AES-(?:128|256)-GCM'",log),log
                 print('Real OpenVPN '+method+' TLS/AEAD handshake passed',flush=True)

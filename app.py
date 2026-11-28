@@ -3,6 +3,7 @@ import argparse,contextlib,hmac,html,json,os,platform,re,secrets,shutil,subproce
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from core import API,VERSION,get_url,parse_feed,parse_wg,resolve_wireguard,password_digest,breach_count,check_exit
+import updater
 BASE=Path(__file__).resolve().parent
 UI=(BASE/'ui'/'index.html').read_bytes()
 CSS=(BASE/'ui'/'style.css').read_bytes()
@@ -137,7 +138,12 @@ def timer_enabled():
 class State:
     def __init__(self,offline=False):
         self.offline=offline; self.relays=[]; self.feed='idle'; self.error=''; self.action_error=''; self.busy=False; self.imported=None; self.ip=''; self.exit={}; self.exit_checked=0; self.exit_generation=0; self.ip_busy=False; self.vault=Vault(); self.watch_busy=False; self.background=False if offline else timer_enabled(); self.lock=threading.RLock(); self.stopped=threading.Event()
-        if not offline: self.refresh(); threading.Thread(target=self.monitor,daemon=True).start()
+        self.update_cache=CONFIG/'required-update.json'
+        self.update_offer=None if offline else updater.cached_offer(self.update_cache)
+        self.update_checking=False; self.update_checked=0; self.update_busy=False; self.update_phase='available' if self.update_offer else 'idle'
+        self.update_message=''; self.update_progress=0; self.update_file=''; self.shutdown_requested=threading.Event()
+        if not offline:
+            self.check_updates(); self.refresh(); threading.Thread(target=self.monitor,daemon=True).start()
     def vpn(self):
         if self.offline: return {'state':'idle','locked':False}
         if NATIVE: return native_client.state()
@@ -149,7 +155,79 @@ class State:
         except (OSError,ValueError): return {'state':'idle','locked':False}
     def snapshot(self):
         with self.lock:
-            return dict(version=VERSION,platform=platform.system(),supported=LINUX or NATIVE,wireguard_supported=LINUX,native_preview=NATIVE,relays=[{k:v for k,v in x.items() if k!='raw'} for x in self.relays],feed=self.feed,error=self.error,action_error=self.action_error,busy=self.busy,vpn=self.vpn(),imported=bool(self.imported),ip=self.ip,exit=self.exit,watch=self.vault.snapshot(),watch_busy=self.watch_busy,background=self.background,offline=self.offline)
+            return dict(version=VERSION,platform=platform.system(),supported=LINUX or NATIVE,wireguard_supported=LINUX,native_preview=NATIVE,relays=[{k:v for k,v in x.items() if k!='raw'} for x in self.relays],feed=self.feed,error=self.error,action_error=self.action_error,busy=self.busy,vpn=self.vpn(),imported=bool(self.imported),ip=self.ip,exit=self.exit,update=self.update_snapshot(),watch=self.vault.snapshot(),watch_busy=self.watch_busy,background=self.background,offline=self.offline)
+    def update_snapshot(self):
+        offer=self.update_offer
+        return dict(required=bool(offer),version=offer['tag'][1:] if offer else '',preview=offer['preview'] if offer else False,
+                    size=offer['size'] if offer else 0,phase=self.update_phase,busy=self.update_busy,progress=self.update_progress,message=self.update_message,file=self.update_file)
+    def remember_update(self,offer):
+        self.update_offer=offer
+        try:
+            if offer: save_json(self.update_cache,offer)
+            else: self.update_cache.unlink(missing_ok=True)
+        except OSError:
+            # Cache failure must not invalidate an in-memory confirmed offer.
+            pass
+    def check_updates(self):
+        with self.lock:
+            if self.offline or self.update_busy or self.update_checking: return
+            self.update_checking=True
+        def task():
+            try:
+                offer=updater.latest_release()
+                with self.lock:
+                    if not self.update_busy:
+                        self.remember_update(offer); self.update_phase='available' if offer else 'idle'; self.update_message=''; self.update_progress=0
+            except Exception:
+                # A failed check is not evidence that a new release exists or
+                # that a previously confirmed mandatory update was withdrawn.
+                pass
+            finally:
+                with self.lock: self.update_checked=time.monotonic(); self.update_checking=False
+        threading.Thread(target=task,daemon=True).start()
+    def perform_vpn_action(self,action,request=None):
+        if NATIVE: native_client.invoke(action,request)
+        else:
+            p=subprocess.run(['/usr/bin/pkexec',str(HELPER),action],input=json.dumps(request or {}),capture_output=True,text=True,timeout=280)
+            if p.returncode: raise RuntimeError((p.stderr or 'Authorization cancelled or operation failed').strip()[-500:])
+    def begin_update(self):
+        with self.lock:
+            if self.offline or not self.update_offer: raise RuntimeError('No confirmed update available')
+            if self.busy or self.update_busy: raise RuntimeError('Wait for the current operation to finish')
+            self.update_busy=True; self.update_phase='preparing'; self.update_message=''; self.update_progress=0; self.update_file=''
+        def progress(done,total):
+            with self.lock: self.update_progress=min(100,int(100*done/total))
+        def task():
+            try:
+                vpn=self.vpn()
+                if vpn.get('locked') or vpn.get('state')!='idle':
+                    with self.lock: self.update_phase='disconnecting'
+                    # Only the user's explicit Disconnect & update action may unlock.
+                    self.perform_vpn_action('disconnect')
+                    vpn=self.vpn()
+                    if vpn.get('locked') or vpn.get('state')!='idle': raise RuntimeError('VPN is not fully disconnected. Unlock before updating.')
+                with self.lock: self.update_phase='checking'
+                offer=updater.latest_release()
+                with self.lock:
+                    self.remember_update(offer)
+                    if not offer:
+                        self.update_phase='idle'; return
+                    self.update_phase='downloading'
+                path=updater.download_update(offer,progress)
+                with self.lock:
+                    self.update_phase='installing'; self.update_file=str(path)
+                vpn=self.vpn()
+                if vpn.get('locked') or vpn.get('state')!='idle': raise RuntimeError('Verified installer saved, but VPN is no longer disconnected. Unlock before installation.')
+                updater.launch_installer(path)
+                with self.lock:
+                    self.update_phase='opened'; self.update_message='Installer opened. Complete the installation and reopen FreeVPN.'
+                    self.shutdown_requested.set()
+            except Exception as e:
+                with self.lock:
+                    self.update_phase='error'; self.update_message=str(e)[:700]
+            finally:
+                with self.lock: self.update_busy=False
+        threading.Thread(target=task,daemon=True).start()
     def refresh(self):
         with self.lock:
             if self.offline or self.feed=='loading': return
@@ -161,21 +239,20 @@ class State:
         threading.Thread(target=task,daemon=True).start()
     def import_profile(self,raw):
         if self.offline: raise RuntimeError('Profile import is disabled in offline preview')
-        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.1.2; use a VPN Gate relay.')
+        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.2; use a VPN Gate relay.')
         if self.vpn().get('locked') or self.busy: raise RuntimeError('Disconnect before importing a profile')
         raw=resolve_wireguard(raw); parse_wg(raw); self.imported=raw
     def invoke(self,action,request=None):
         if self.offline: raise RuntimeError('Network operations disabled in screenshot/test mode')
         if not (LINUX or NATIVE): raise RuntimeError('Unsupported platform')
         with self.lock:
+            if self.update_busy: raise RuntimeError('An update is already in progress')
+            if action=='connect' and self.update_offer: raise RuntimeError('FreeVPN must be updated before connecting')
             if self.busy: raise RuntimeError('A VPN operation is already in progress')
             self.busy=True; self.action_error=''; self.ip=''; self.exit={}; self.exit_checked=0; self.exit_generation+=1
         def task():
             try:
-                if NATIVE: native_client.invoke(action,request)
-                else:
-                    p=subprocess.run(['/usr/bin/pkexec',str(HELPER),action],input=json.dumps(request or {}),capture_output=True,text=True,timeout=280)
-                    if p.returncode: raise RuntimeError((p.stderr or 'Authorization cancelled or operation failed').strip()[-500:])
+                self.perform_vpn_action(action,request)
             except Exception as e: self.action_error=str(e)[:500]
             finally: self.busy=False
         threading.Thread(target=task,daemon=True).start()
@@ -210,6 +287,7 @@ class State:
         if on and not self.background: raise RuntimeError('The background timer did not activate')
     def monitor(self):
         while not self.stopped.wait(5):
+            if not self.update_checked or time.monotonic()-self.update_checked>=updater.CHECK_INTERVAL: self.check_updates()
             vpn=self.vpn()
             with self.lock:
                 connected=vpn.get('state')=='connected'
@@ -265,7 +343,10 @@ class Handler(BaseHTTPRequestHandler):
             length=int(self.headers.get('Content-Length','0'))
             if not 0<=length<=100000: raise ValueError('Request too large')
             data=json.loads(self.rfile.read(length)); s=self.server.state
-            if path=='api/refresh': s.refresh()
+            if s.update_offer and path not in ('api/update/start','api/disconnect'):
+                self.send(409,{'error':'A mandatory FreeVPN update is available'}); return
+            if path=='api/update/start': s.begin_update()
+            elif path=='api/refresh': s.refresh()
             elif path=='api/connect': s.connect(data)
             elif path=='api/disconnect': s.invoke('disconnect')
             elif path=='api/import': s.import_profile(data['profile'])
@@ -328,8 +409,12 @@ def main():
     if NATIVE:
         try:
             import webview
-            x,y,h=geometry(); webview.create_window('FreeVPN',server.url,width=440,height=h,x=x,y=y,resizable=False,on_top=True,text_select=True)
-            webview.start(gui='edgechromium' if SYSTEM=='Windows' else 'cocoa',private_mode=True,debug=False)
+            x,y,h=geometry(); window=webview.create_window('FreeVPN',server.url,width=440,height=h,x=x,y=y,resizable=False,on_top=True,text_select=True)
+            def close_for_update():
+                while not state.stopped.wait(.25):
+                    if state.shutdown_requested.is_set():
+                        window.destroy(); return
+            webview.start(close_for_update,gui='edgechromium' if SYSTEM=='Windows' else 'cocoa',private_mode=True,debug=False)
         finally: state.stopped.set(); server.shutdown()
         return
     browser=find_browser()
@@ -341,6 +426,12 @@ def main():
     x,y,h=geometry()
     with tempfile.TemporaryDirectory(prefix='freevpn-ui-') as profile:
         proc=subprocess.Popen([browser,'--app='+server.url,'--user-data-dir='+profile,f'--window-size=440,{h}',f'--window-position={x},{y}','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','--disable-extensions','--no-proxy-server','--disable-features=PasswordManagerOnboarding,PasswordLeakDetection','--disable-save-password-bubble'])
-        try: proc.wait()
+        try:
+            while proc.poll() is None:
+                if state.shutdown_requested.wait(.25):
+                    proc.terminate()
+                    try: proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                    break
         finally: state.stopped.set(); server.shutdown()
 if __name__=='__main__': main()

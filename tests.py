@@ -4,7 +4,7 @@ from pathlib import Path
 from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure,openvpn_attempts,retry_relay_failure,check_exit,parse_exit_trace,windows_routes_match,ROUTE_PROBES
 RAW='client\nremote vpn.example 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\nup /tmp/bad\nplugin /tmp/bad.so\n'
 KEY=base64.b64encode(b'a'*32).decode()
-WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
+WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
 class Tests(unittest.TestCase):
     def test_strict(self):
         p=parse_ovpn(RAW,'8.8.8.8'); s=p['config']; self.assertIn('data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM',s); self.assertNotIn('CBC',s); self.assertNotIn('/tmp/bad',s); self.assertIn('tls-version-min 1.2',s); self.assertIn('remote-cert-tls server',s); self.assertIn('allow-compression no',s)
@@ -91,7 +91,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): breach_count(digest,lambda *x:b'Not a valid response')
     def test_version(self):
         from core import VERSION
-        self.assertEqual(VERSION,'1.1.2')
+        self.assertEqual(VERSION,'1.2')
     def test_pf_rules(self):
         from native_helper import pf_rules
         p=parse_ovpn(RAW,'8.8.8.8'); s=pf_rules(p,'utun20')
@@ -109,6 +109,59 @@ class Tests(unittest.TestCase):
         with self.assertRaises(RuntimeError): tap_alias('{1234}\tFreeVPN\ttap0901\n{5678}\tFreeVPN\ttap0901\n')
         env=clean_child_env({'PSModulePath':'incompatible','PYTHONHOME':'bundle','PATH':'system','KEEP':'1'})
         self.assertNotIn('PSModulePath',env); self.assertNotIn('PYTHONHOME',env); self.assertEqual(env['KEEP'],'1')
+    def test_updater_release_selection(self):
+        import updater
+        def release(tag,system='Windows',machine='AMD64',draft=False,preview=True):
+            name=updater.package_name(tag,system,machine)
+            return {'tag_name':tag,'published_at':'2026-01-01T00:00:00Z','draft':draft,'prerelease':preview,'assets':[
+                {'name':name,'state':'uploaded','size':20,'browser_download_url':updater.asset_url(tag,name)},
+                {'name':'SHA256SUMS.txt','state':'uploaded','size':80,'browser_download_url':updater.asset_url(tag,'SHA256SUMS.txt')}]}
+        rows=[release('v1.9'),release('v1.10'),release('v1.12',draft=True),release('v1.2.1'),release('v1.1')]
+        self.assertEqual(updater.choose_release(rows,'1.2','Windows','AMD64')['tag'],'v1.10')
+        bad=release('v1.11'); bad['assets'][0]['browser_download_url']='https://evil.example/FreeVPN.exe'
+        self.assertEqual(updater.choose_release(rows+[bad],'1.2','Windows','AMD64')['tag'],'v1.10')
+        incomplete=release('v2.0'); incomplete['assets'].pop()
+        self.assertIsNone(updater.choose_release([incomplete],'1.2','Windows','AMD64'))
+        self.assertIsNone(updater.choose_release(rows,'1.10','Windows','AMD64'))
+        self.assertEqual(updater.package_name('v1.3','Darwin','arm64'),'FreeVPN-1.3-macOS-arm64.dmg')
+        self.assertEqual(updater.package_name('v1.3','Linux','x86_64'),'freevpn_1.3_amd64.deb')
+        self.assertFalse(updater.safe_download_url('https://github.com.evil.example/a'))
+        self.assertFalse(updater.safe_download_url('http://github.com/a'))
+        self.assertTrue(updater.safe_download_url('https://release-assets.githubusercontent.com/a'))
+    def test_updater_download_checksum(self):
+        import updater,io
+        from unittest.mock import patch
+        data=b'installer fixture'; tag='v1.3'; name=updater.package_name(tag)
+        digest=hashlib.sha256(data).hexdigest()
+        offer={'tag':tag,'name':name,'size':len(data),'digest':'sha256:'+digest,'preview':True}
+        def fetch(url):
+            return io.BytesIO((digest+'  '+name+'\n').encode() if url.endswith('SHA256SUMS.txt') else data)
+        with tempfile.TemporaryDirectory() as d:
+            location=Path(d)/'update'; location.mkdir()
+            with patch.object(updater.tempfile,'mkdtemp',return_value=str(location)):
+                p=updater.download_update(offer,opener=fetch)
+                self.assertEqual(p.read_bytes(),data)
+            location=Path(d)/'corrupt'; location.mkdir()
+            def corrupt(url):
+                return fetch(url) if url.endswith('SHA256SUMS.txt') else io.BytesIO(b'x'*len(data))
+            with patch.object(updater.tempfile,'mkdtemp',return_value=str(location)):
+                with self.assertRaises(ValueError): updater.download_update(offer,opener=corrupt)
+            self.assertFalse(location.exists())
+        with self.assertRaises(ValueError): updater.expected_hash((digest+'  '+name+'\n') .encode()*2,name)
+    def test_mandatory_update_api_gate(self):
+        import app,updater
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG=Path(d); s=app.State(offline=True)
+            s.update_offer={'tag':'v1.3','name':updater.package_name('v1.3'),'size':20,'preview':False}
+            server=app.Server(s); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+            try:
+                headers={'X-FreeVPN':server.token,'Origin':server.origin,'Content-Type':'application/json'}
+                with urllib.request.urlopen(urllib.request.Request(server.url+'api/state',headers=headers)) as r:
+                    self.assertTrue(json.load(r)['update']['required'])
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(urllib.request.Request(server.url+'api/refresh',headers=headers,data=b'{}'))
+                self.assertEqual(ctx.exception.code,409)
+            finally: server.shutdown(); server.server_close()
     def test_http(self):
         import app
         with tempfile.TemporaryDirectory() as d:

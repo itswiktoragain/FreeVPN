@@ -1,9 +1,9 @@
 Package: freevpn
-Version: 1.1.2
+Version: 1.2
 Architecture: amd64
 Maintainer: Wiktor Laskowski <propalnie15@gmail.com>
 Depends: python3 (>= 3.10), nftables, wireguard-tools, iproute2, iputils-ping, systemd, pkexec | policykit-1, systemd-resolved | resolvconf | openresolv, libsecret-tools, x11-xserver-utils
-Recommends: gnome-keyring, libnotify-bin, chromium | google-chrome-stable | microsoft-edge-stable, zenity
+Recommends: gnome-keyring, libnotify-bin, chromium | google-chrome-stable | microsoft-edge-stable, zenity, x-terminal-emulator
 Section: net
 Priority: optional
 Description: FreeVPN protected VPN desktop client and password breach monitor

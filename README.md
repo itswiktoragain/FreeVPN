@@ -1,4 +1,4 @@
-# FreeVPN 1.1.2
+# FreeVPN 1.2
 
 **Author:** Wiktor Laskowski · propalnie15@gmail.com
 
@@ -6,7 +6,7 @@ Desktop client for Ubuntu 24.04 / Linux Mint 22.x compatible x86-64 Linux, Windo
 
 ## Install
 
-Linux: `sudo apt install ./freevpn_1.1.2_amd64.deb` (system library dependencies are pulled from configured repositories). The DEB includes its own OpenVPN executable; the distro `openvpn` package is not required. The binary is built for Ubuntu 24.04-compatible x86-64 systems. Launch FreeVPN from the application menu or `freevpn`. Chrome, Edge, Chromium or Brave must be installed. The app attempts to place itself at the bottom right of the primary display (X11); other window managers may override placement. A systemd Linux desktop and an active systemd-resolved service or resolvconf are required. Authentication prompts are issued by the system's polkit agent when connecting or disconnecting. Use a standard non-root desktop account.
+Linux: `sudo apt install ./freevpn_1.2_amd64.deb` (system library dependencies are pulled from configured repositories). The DEB includes its own OpenVPN executable; the distro `openvpn` package is not required. The binary is built for Ubuntu 24.04-compatible x86-64 systems. Launch FreeVPN from the application menu or `freevpn`. Chrome, Edge, Chromium or Brave must be installed. The app attempts to place itself at the bottom right of the primary display (X11); other window managers may override placement. A systemd Linux desktop and an active systemd-resolved service or resolvconf are required. Authentication prompts are issued by the system's polkit agent when connecting or disconnecting. Use a standard non-root desktop account.
 
 ### Windows and macOS (native security previews)
 
@@ -40,8 +40,14 @@ Checks are due every six hours, with retry after errors. Enable optional backgro
 
 ## Release identity
 
-Public release: `v1.1.2`. Debian package: `freevpn`; Windows installer AppId: `FreeVPN` (no previous MSI UpgradeCode existed); macOS bundle ID: `com.freevpn.desktop`. The workflow publishes a distinct `v1.1.2` release and leaves the older tags and assets untouched. The version changes, but application and installer identities remain the same. The attached source ZIP and release notes identify the actual build commit. Bundled OpenVPN runtime provenance and corresponding source archives are included as separate release assets. The Windows upstream runtime/driver remains a shared system component and is not removed by FreeVPN uninstallation. Linux/macOS bundled engines are updated by rebuilding FreeVPN; system OpenVPN package updates do not update them.
+Public release: `v1.2`. Debian package: `freevpn`; Windows installer AppId: `FreeVPN` (no previous MSI UpgradeCode existed); macOS bundle ID: `com.freevpn.desktop`. The workflow publishes a distinct `v1.2` release and leaves the older tags and assets untouched. The version changes, but application and installer identities remain the same. The attached source ZIP and release notes identify the actual build commit. Bundled OpenVPN runtime provenance and corresponding source archives are included as separate release assets. The Windows upstream runtime/driver remains a shared system component and is not removed by FreeVPN uninstallation. Linux/macOS bundled engines are updated by rebuilding FreeVPN; system OpenVPN package updates do not update them.
 
 ### IP location vs device location
 
 While connected, FreeVPN checks its public IPv4 via ipify and the IP/country reported by Cloudflare's HTTPS trace endpoint. These checks send ordinary HTTPS requests to those services, repeat once per minute after successful checks, and do not request precise device location. Two matching IP results are evidence for those requests, not proof that every application is routed correctly or that DNS/WebRTC cannot leak. Different IP results, unexpected IPv6, or a country mismatch are shown as warnings. IP geolocation databases may disagree. A VPN does not change Wi-Fi/GPS-based Windows or browser location, your account country, cookies, locale, or time zone. Revoke location access for sites that should not know your device position; do not mistake a relay's advertised country for independently verified exit location.
+
+### Mandatory updates
+
+FreeVPN checks the official `itswiktoragain/FreeVPN` GitHub release list at startup and every 15 minutes while open. Numeric version comparison includes published preview releases, ignores drafts and incomplete/incompatible packages, and never offers a downgrade. A confirmed newer version covers the whole application in a non-dismissible update screen, including Password Watch; the local API refuses normal actions until updated. The app caches the confirmed update in its user configuration directory. An unavailable GitHub API does not falsely require an update, and a previously confirmed update remains mandatory until a successful check confirms its withdrawal or the app is upgraded.
+
+Update now downloads the platform-specific package from the official release, checks its published length and SHA-256 against `SHA256SUMS.txt` (and GitHub's asset digest when available), opens the ordinary OS installer, then closes FreeVPN. The user must approve installation using the OS: Windows Setup, macOS DMG (replace FreeVPN.app), or Linux apt in a terminal / package installer. The update screen never silently disconnects the VPN; the explicit Disconnect & update action unlocks the guard before installation. If the download or launch fails, the screen stays open with a retry button. These checks trust GitHub and the repository publisher; they are not an independent code-signing or security audit. Windows portable users receive the standard Setup EXE and may need to remove their old extracted copy after installing.

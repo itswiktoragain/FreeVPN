@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-out="${1:-$(pwd)/freevpn_1.1.2_amd64.deb}"
+out="${1:-$(pwd)/freevpn_1.2_amd64.deb}"
 engine="${FREEVPN_ENGINE_DIR:-$(pwd)/build/engine-linux}"
 [ -x "$engine/openvpn" ] && [ -s "$engine/depends.txt" ] && [ -s "$engine/architecture.txt" ] || { echo "Stage the Linux VPN engine first: bash packaging/stage-linux-engine.sh" >&2; exit 1; }
 root=$(mktemp -d)
@@ -14,7 +14,7 @@ install -m 755 "$engine/openvpn" "$root/usr/lib/freevpn/engine/openvpn"
 install -m 644 "$engine/copyright" "$engine/version.txt" "$root/usr/share/doc/freevpn/openvpn/"
 install -m 755 packaging/freevpn "$root/usr/bin/freevpn"
 install -m 755 freevpn-helper "$root/usr/lib/freevpn/freevpn-helper"
-install -m 644 app.py core.py "$root/usr/lib/freevpn/"
+install -m 644 app.py core.py updater.py "$root/usr/lib/freevpn/"
 install -m 644 ui/index.html ui/style.css ui/app.js "$root/usr/lib/freevpn/ui/"
 install -m 644 packaging/freevpn.desktop "$root/usr/share/applications/freevpn.desktop"
 install -m 644 packaging/freevpn.svg "$root/usr/share/icons/hicolor/scalable/apps/freevpn.svg"

@@ -1,5 +1,5 @@
 #define MyAppName "FreeVPN"
-#define MyAppVersion "1.1.2"
+#define MyAppVersion "1.2"
 #define MyAppPublisher "Wiktor Laskowski"
 [Setup]
 ; Stable installer identity. There was no prior MSI UpgradeCode or installer AppId.
@@ -18,16 +18,18 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\release
-OutputBaseFilename=FreeVPN-1.1.2-Windows-x64-Setup
+OutputBaseFilename=FreeVPN-1.2-Windows-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
 SetupIconFile=freevpn.ico
-VersionInfoVersion=1.1.2.0
+VersionInfoVersion=1.2.0.0
 VersionInfoCompany=Wiktor Laskowski
 VersionInfoDescription=FreeVPN Setup
 VersionInfoProductName=FreeVPN
-VersionInfoProductVersion=1.1.2
+VersionInfoProductVersion=1.2
 [Files]
 Source: "..\dist\FreeVPN.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\FreeVPN-helper\*"; DestDir: "{app}\helper"; Flags: ignoreversion recursesubdirs createallsubdirs
