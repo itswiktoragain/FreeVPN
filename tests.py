@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os,sys,tempfile,unittest,base64,json,threading,urllib.request,urllib.error,hashlib,subprocess
 from pathlib import Path
-from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure,openvpn_attempts,retry_relay_failure
+from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure,openvpn_attempts,retry_relay_failure,check_exit,parse_exit_trace,windows_routes_match,ROUTE_PROBES
 RAW='client\nremote vpn.example 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\nup /tmp/bad\nplugin /tmp/bad.so\n'
 KEY=base64.b64encode(b'a'*32).decode()
 WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
@@ -51,6 +51,22 @@ class Tests(unittest.TestCase):
         self.assertFalse(retry_relay_failure(openvpn_failure('TLS Error')))
         with self.assertRaises(ValueError): parse_ovpn(RAW,'8.8.8.8',auth_method='certificate')
         with self.assertRaises(ValueError): parse_ovpn(RAW,'8.8.8.8',modern_cipher='AES-128-CBC')
+    def test_exit_verification(self):
+        def fetch(ip='8.8.8.8',trace='8.8.8.8',country='JP',missing=False):
+            def response(url,cap):
+                if 'ipify' in url: return ip.encode()
+                if missing: raise OSError('fixture failure')
+                return ('ip='+trace+'\nloc='+country+'\ncolo=NRT\n').encode()
+            return response
+        x=check_exit('JP',fetch())
+        self.assertEqual((x['state'],x['country'],x['ip']),('observed','JP','8.8.8.8'))
+        self.assertEqual(check_exit('JP',fetch(country='PL'))['state'],'country_mismatch')
+        self.assertEqual(check_exit('JP',fetch(trace='9.9.9.9'))['state'],'different_ips')
+        self.assertEqual(check_exit('JP',fetch(trace='2606:4700::1111'))['state'],'ipv6')
+        self.assertEqual(check_exit('JP',fetch(missing=True))['state'],'partial')
+        with self.assertRaises(ValueError): parse_exit_trace(b'ip=127.0.0.1\nloc=JP\n')
+        self.assertTrue(windows_routes_match('FreeVPN',lambda a:'freevpn'))
+        self.assertFalse(windows_routes_match('FreeVPN',lambda a:'Ethernet' if a==ROUTE_PROBES[-1] else 'FreeVPN'))
     def test_openvpn_failure(self):
         self.assertEqual(openvpn_failure('AUTH: Received control message: AUTH_FAILED').code,'auth')
         self.assertEqual(openvpn_failure('AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)').code,'cipher')

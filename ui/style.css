@@ -4,3 +4,5 @@
 #vpn{display:flex;flex-direction:column}#vpn> :not(.locations){flex-shrink:0}#vpn .locations{flex:1;min-height:155px;max-height:280px}#vpn .locations .relay{flex-shrink:0}
 
 .connection-error{margin:8px 0 0;padding:9px 11px;background:#fff2eb;border:1px solid #e8c7b9;color:#86402d;border-radius:10px;font-size:11px;line-height:1.45;overflow-wrap:anywhere;}
+
+.exit-check{margin:8px 0 0;padding:9px 11px;background:white;border:1px solid var(--line);border-radius:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;font-size:11px}.exit-check span{display:block;color:var(--muted);margin-bottom:3px}.exit-check strong{display:block;overflow-wrap:anywhere}.exit-check small{grid-column:1/-1;color:var(--muted);font-size:10px;line-height:1.4}.exit-warning{border-color:#dfb6a6;background:#fff5ee}.exit-warning small{color:#86402d}

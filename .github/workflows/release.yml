@@ -23,6 +23,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openvpn
           bash packaging/stage-linux-engine.sh
+      - name: Real isolated OpenVPN handshake tests
+        run: sudo unshare --net -- python3 tests_handshake.py "$PWD/build/engine-linux/openvpn"
       - name: Build and verify DEB
         run: |
           bash build-deb.sh "$PWD/release/freevpn_1.1.2_amd64.deb"

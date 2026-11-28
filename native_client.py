@@ -1,6 +1,7 @@
 """Unprivileged launcher for the platform-specific administrative helper."""
 import json,os,platform,re,shlex,subprocess,sys,tempfile
 from pathlib import Path
+from core import windows_routes_match,ROUTE_PROBES
 WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'
 def status_path():
     if WIN:
@@ -38,13 +39,13 @@ def state():
     if data.get('state')=='connected':
         try:
             if WIN:
-                import ctypes
-                from ctypes import wintypes
-                api=ctypes.windll.iphlpapi; index=wintypes.DWORD(); luid=ctypes.c_ulonglong(); alias=ctypes.create_unicode_buffer(257)
-                if api.GetBestInterface(0x01010101,ctypes.byref(index)) or api.ConvertInterfaceIndexToLuid(index,ctypes.byref(luid)) or api.ConvertInterfaceLuidToAlias(ctypes.byref(luid),alias,len(alias)) or alias.value!=data.get('iface'):
-                    data.update(state='reconnecting',error='Tunnel route not present. Explicitly unlock if needed.')
+                if not windows_routes_match(data.get('iface','')):
+                    data.update(state='reconnecting',error='A public destination is not routed through the VPN. Explicitly unlock if needed.')
                 return data
-            r=subprocess.run(['/sbin/route','-n','get','1.1.1.1'],capture_output=True,text=True,timeout=2)
-            if not re.search(r'interface:\s*'+re.escape(data.get('iface','?'))+r'\s*$',r.stdout,re.M): data.update(state='reconnecting',error='Tunnel route not present. Explicitly unlock if needed.')
-        except (OSError,subprocess.TimeoutExpired,AttributeError): pass
+            for address in ROUTE_PROBES:
+                r=subprocess.run(['/sbin/route','-n','get',address],capture_output=True,text=True,timeout=2)
+                if not re.search(r'interface:\s*'+re.escape(data.get('iface','?'))+r'\s*$',r.stdout,re.M):
+                    data.update(state='reconnecting',error='A public destination is not routed through the VPN. Explicitly unlock if needed.')
+                    break
+        except (OSError,subprocess.TimeoutExpired,AttributeError,RuntimeError): data.update(state='reconnecting',error='Could not verify tunnel routes. Explicitly unlock if needed.')
     return data

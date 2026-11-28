@@ -2,7 +2,7 @@
 import argparse,contextlib,hmac,html,json,os,platform,re,secrets,shutil,subprocess,sys,tempfile,threading,time,uuid,webbrowser
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
-from core import API,VERSION,get_url,parse_feed,parse_wg,resolve_wireguard,password_digest,breach_count
+from core import API,VERSION,get_url,parse_feed,parse_wg,resolve_wireguard,password_digest,breach_count,check_exit
 BASE=Path(__file__).resolve().parent
 UI=(BASE/'ui'/'index.html').read_bytes()
 CSS=(BASE/'ui'/'style.css').read_bytes()
@@ -136,7 +136,7 @@ def timer_enabled():
 
 class State:
     def __init__(self,offline=False):
-        self.offline=offline; self.relays=[]; self.feed='idle'; self.error=''; self.action_error=''; self.busy=False; self.imported=None; self.ip=''; self.ip_busy=False; self.vault=Vault(); self.watch_busy=False; self.background=False if offline else timer_enabled(); self.lock=threading.RLock(); self.stopped=threading.Event()
+        self.offline=offline; self.relays=[]; self.feed='idle'; self.error=''; self.action_error=''; self.busy=False; self.imported=None; self.ip=''; self.exit={}; self.exit_checked=0; self.exit_generation=0; self.ip_busy=False; self.vault=Vault(); self.watch_busy=False; self.background=False if offline else timer_enabled(); self.lock=threading.RLock(); self.stopped=threading.Event()
         if not offline: self.refresh(); threading.Thread(target=self.monitor,daemon=True).start()
     def vpn(self):
         if self.offline: return {'state':'idle','locked':False}
@@ -149,7 +149,7 @@ class State:
         except (OSError,ValueError): return {'state':'idle','locked':False}
     def snapshot(self):
         with self.lock:
-            return dict(version=VERSION,platform=platform.system(),supported=LINUX or NATIVE,wireguard_supported=LINUX,native_preview=NATIVE,relays=[{k:v for k,v in x.items() if k!='raw'} for x in self.relays],feed=self.feed,error=self.error,action_error=self.action_error,busy=self.busy,vpn=self.vpn(),imported=bool(self.imported),ip=self.ip,watch=self.vault.snapshot(),watch_busy=self.watch_busy,background=self.background,offline=self.offline)
+            return dict(version=VERSION,platform=platform.system(),supported=LINUX or NATIVE,wireguard_supported=LINUX,native_preview=NATIVE,relays=[{k:v for k,v in x.items() if k!='raw'} for x in self.relays],feed=self.feed,error=self.error,action_error=self.action_error,busy=self.busy,vpn=self.vpn(),imported=bool(self.imported),ip=self.ip,exit=self.exit,watch=self.vault.snapshot(),watch_busy=self.watch_busy,background=self.background,offline=self.offline)
     def refresh(self):
         with self.lock:
             if self.offline or self.feed=='loading': return
@@ -169,7 +169,7 @@ class State:
         if not (LINUX or NATIVE): raise RuntimeError('Unsupported platform')
         with self.lock:
             if self.busy: raise RuntimeError('A VPN operation is already in progress')
-            self.busy=True; self.action_error=''; self.ip=''
+            self.busy=True; self.action_error=''; self.ip=''; self.exit={}; self.exit_checked=0; self.exit_generation+=1
         def task():
             try:
                 if NATIVE: native_client.invoke(action,request)
@@ -210,16 +210,28 @@ class State:
         if on and not self.background: raise RuntimeError('The background timer did not activate')
     def monitor(self):
         while not self.stopped.wait(5):
-            if self.vpn().get('state')=='connected' and not self.ip and not self.ip_busy:
-                self.ip_busy=True
-                def checkip():
-                    try:
-                        import ipaddress
-                        self.ip=str(ipaddress.IPv4Address(get_url('https://api.ipify.org',100).decode().strip()))
-                    except Exception: pass
-                    finally: self.ip_busy=False
-                threading.Thread(target=checkip,daemon=True).start()
-            if self.vpn().get('state')!='connected': self.ip=''
+            vpn=self.vpn()
+            with self.lock:
+                connected=vpn.get('state')=='connected'
+                if not connected:
+                    if self.exit or self.ip:
+                        self.exit_generation+=1
+                    self.ip=''; self.exit={}; self.exit_checked=0
+                elif not self.busy and not self.ip_busy and (not self.exit_checked or time.monotonic()-self.exit_checked>=60):
+                    self.ip_busy=True
+                    generation=self.exit_generation
+                    endpoint=vpn.get('endpoint','')
+                    expected=next((r['code'] for r in self.relays if r['ip']==endpoint),'')
+                    def checkip(generation=generation,endpoint=endpoint,expected=expected):
+                        try:
+                            result=check_exit(expected)
+                            current=self.vpn()
+                            with self.lock:
+                                if generation==self.exit_generation and current.get('state')=='connected' and current.get('endpoint','')==endpoint and not self.busy:
+                                    self.exit=result; self.ip=result['ip'] or result['trace_ip']; self.exit_checked=time.monotonic()
+                        finally:
+                            with self.lock: self.ip_busy=False
+                    threading.Thread(target=checkip,daemon=True).start()
             if not self.watch_busy:
                 due=self.vault.due()
                 if due: self.watch(due)

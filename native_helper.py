@@ -3,7 +3,7 @@
 import ctypes, json, os, platform, re, secrets, shutil, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import contextmanager
-from core import openvpn_attempts,openvpn_failure,RelayError,retry_relay_failure
+from core import openvpn_attempts,openvpn_failure,RelayError,retry_relay_failure,windows_routes_match,ROUTE_PROBES
 WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'; BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
 ANCHOR='com.apple/000-freevpn'; TAP='FreeVPN'; EXPECTED_FILTERS=14
 WINDOWS_MSI_SHA256='d050efadc6cabc4e304eb810dd7fedfc54b859d34730ab9cdcb22d61eb86ab7a'
@@ -92,21 +92,6 @@ def tap_alias(listing):
         matches.append(name)
     if len(matches)>1: raise RuntimeError('Multiple FreeVPN adapters found')
     return matches[0] if matches else None
-
-def windows_route_alias():
-    from ctypes import wintypes as w
-    api=ctypes.WinDLL('iphlpapi.dll',use_last_error=True,winmode=0x800)
-    index=w.DWORD(); luid=ctypes.c_ulonglong(); alias=ctypes.create_unicode_buffer(257)
-    api.GetBestInterface.argtypes=[w.DWORD,ctypes.POINTER(w.DWORD)]; api.GetBestInterface.restype=w.DWORD
-    api.ConvertInterfaceIndexToLuid.argtypes=[w.DWORD,ctypes.POINTER(ctypes.c_ulonglong)]; api.ConvertInterfaceIndexToLuid.restype=w.DWORD
-    api.ConvertInterfaceLuidToAlias.argtypes=[ctypes.POINTER(ctypes.c_ulonglong),w.LPWSTR,ctypes.c_size_t]; api.ConvertInterfaceLuidToAlias.restype=w.DWORD
-    for result in (api.GetBestInterface(0x01010101,ctypes.byref(index)),):
-        if result: raise RuntimeError('GetBestInterface failed: '+str(result))
-    result=api.ConvertInterfaceIndexToLuid(index,ctypes.byref(luid))
-    if result: raise RuntimeError('ConvertInterfaceIndexToLuid failed: '+str(result))
-    result=api.ConvertInterfaceLuidToAlias(ctypes.byref(luid),alias,len(alias))
-    if result: raise RuntimeError('ConvertInterfaceLuidToAlias failed: '+str(result))
-    return alias.value
 
 def windows_process_matches(pid,expected):
     from ctypes import wintypes as w
@@ -408,11 +393,12 @@ def connect(req):
                 s.pop('pid',None); save(s); (PRIVATE/'pid').unlink(missing_ok=True)
                 time.sleep(.5)
         if MAC:
-            route=cmd(['/sbin/route','-n','get','1.1.1.1']).stdout
-            if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found')
+            for address in ROUTE_PROBES:
+                route=cmd(['/sbin/route','-n','get',address]).stdout
+                if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found for '+address)
             pf_set(profile,iface); dns_mac(s)
         else:
-            if windows_route_alias().casefold()!=iface.casefold() or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
+            if not windows_routes_match(iface) or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
         m=re.findall(r"Data Channel: cipher '([^']+)'",log)
         status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,legacy=profile['legacy'],cipher=m[-1] if m else profile['cipher'],auth_method=profile['auth_method'],preview=True)
     except Exception as e:
