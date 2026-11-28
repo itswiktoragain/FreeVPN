@@ -1,0 +1,60 @@
+#define MyAppName "FreeVPN"
+#define MyAppVersion "1.0"
+#define MyAppPublisher "Wiktor Laskowski"
+[Setup]
+; Stable installer identity. There was no prior MSI UpgradeCode or installer AppId.
+AppId=FreeVPN
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL=https://github.com/itswiktoragain/FreeVPN
+AppContact=propalnie15@gmail.com
+DefaultDirName={autopf}\FreeVPN
+DefaultGroupName=FreeVPN
+DisableProgramGroupPage=yes
+UninstallDisplayIcon={app}\FreeVPN.exe
+UninstallDisplayName=FreeVPN
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+OutputDir=..\release
+OutputBaseFilename=FreeVPN-1.0-Windows-x64-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+SetupIconFile=freevpn.ico
+VersionInfoVersion=1.0.0.0
+VersionInfoCompany=Wiktor Laskowski
+VersionInfoDescription=FreeVPN Setup
+VersionInfoProductName=FreeVPN
+VersionInfoProductVersion=1.0
+[Files]
+Source: "..\dist\FreeVPN.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\FreeVPN-helper\*"; DestDir: "{app}\helper"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+[Icons]
+Name: "{group}\FreeVPN"; Filename: "{app}\FreeVPN.exe"
+Name: "{autodesktop}\FreeVPN"; Filename: "{app}\FreeVPN.exe"; Tasks: desktopicon
+[Tasks]
+Name: desktopicon; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+[UninstallRun]
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FreeVPN Password Watch"" /F"; Flags: runhidden waituntilterminated
+[Code]
+function GuardIsClear(GuardPath: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  if FileExists(GuardPath) then begin
+    Result := Exec(GuardPath, 'check-clear', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+    if not Result then MsgBox('Disconnect and explicitly unlock FreeVPN before installing or uninstalling it. If needed, use the recovery instructions in the README.', mbError, MB_OK);
+  end;
+end;
+function InitializeSetup(): Boolean;
+begin
+  Result := GuardIsClear(ExpandConstant('{autopf}\FreeVPN\helper\native_guard.exe'));
+end;
+function InitializeUninstall(): Boolean;
+begin
+  Result := GuardIsClear(ExpandConstant('{app}\helper\native_guard.exe'));
+end;

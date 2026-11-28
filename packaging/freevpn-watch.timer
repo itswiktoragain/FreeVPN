@@ -1,0 +1,11 @@
+[Unit]
+Description=FreeVPN background password monitoring
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=45
+Unit=freevpn-watch.service
+
+[Install]
+WantedBy=timers.target

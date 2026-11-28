@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+import os,sys,tempfile,unittest,base64,json,threading,urllib.request,urllib.error,hashlib,subprocess
+from pathlib import Path
+from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed
+RAW='client\nremote vpn.example 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\nup /tmp/bad\nplugin /tmp/bad.so\n'
+KEY=base64.b64encode(b'a'*32).decode()
+WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
+class Tests(unittest.TestCase):
+    def test_strict(self):
+        p=parse_ovpn(RAW,'8.8.8.8'); s=p['config']; self.assertIn('data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM',s); self.assertNotIn('CBC',s); self.assertNotIn('/tmp/bad',s); self.assertIn('tls-version-min 1.2',s); self.assertIn('remote-cert-tls server',s); self.assertIn('allow-compression no',s)
+    def test_compat(self):
+        p=parse_ovpn(RAW,'8.8.8.8',True); self.assertIn('data-ciphers-fallback AES-128-CBC',p['config']); self.assertTrue(p['legacy'])
+    def test_untrusted_ip(self):
+        for ip in ['127.0.0.1','10.0.0.1','192.0.2.1','224.0.0.1','8.8.8.8\nadd rule inet x y accept']:
+            with self.assertRaises(ValueError): parse_ovpn(RAW,ip)
+    def test_wireguard(self):
+        s=parse_wg(resolve_wireguard(WG))['config']; self.assertIn('FwMark = 0x4656',s); self.assertNotIn('fd00',s); self.assertNotIn('::/0',s); self.assertNotIn('DNS',s)
+        for bad in [WG.replace('Address =','PreUp = curl bad\nAddress ='),WG.replace('0.0.0.0/0, ::/0','10.0.0.0/8'),WG.replace('8.8.8.8','192.168.1.1')]:
+            with self.assertRaises(ValueError): parse_wg(bad)
+    def test_firewall(self):
+        s=firewall(parse_wg(WG)); self.assertIn('policy drop',s); self.assertIn('meta mark 0x4656 ip daddr 8.8.8.8 udp dport 51820 accept',s); self.assertIn('meta nfproto ipv4 oifname "freevpn0" accept',s); self.assertNotIn('ct state established,related accept\nadd chain',s); self.assertIn('hook forward',s)
+        s=firewall(parse_ovpn(RAW,'8.8.8.8')); self.assertIn('meta skuid 0 ip daddr 8.8.8.8 tcp dport 443 accept',s)
+    def test_range(self):
+        digest=password_digest('test only'); self.assertEqual(digest,hashlib.sha1(b'test only').hexdigest().upper()); calls=[]
+        def fake(url,cap,headers):
+            calls.append((url,headers)); return (digest[5:]+':17\r\n'+'F'*35+':0\r\n').encode()
+        self.assertEqual(breach_count(digest,fake),17); self.assertEqual(calls[0][0].split('/')[-1],digest[:5]); self.assertEqual(calls[0][1]['Add-Padding'],'true'); self.assertNotIn(digest[5:],calls[0][0]); self.assertEqual(breach_count(digest,lambda *x:('F'*35+':0\r\n').encode()),0)
+        with self.assertRaises(ValueError): breach_count(digest,lambda *x:b'Not a valid response')
+    def test_version(self):
+        from core import VERSION
+        self.assertEqual(VERSION,'1.0')
+    def test_pf_rules(self):
+        from native_helper import pf_rules
+        p=parse_ovpn(RAW,'8.8.8.8'); s=pf_rules(p,'utun20')
+        self.assertIn('pass quick on utun20 inet all keep state (if-bound)',s)
+        self.assertIn('pass out quick inet proto tcp from any to 8.8.8.8 port 443 keep state (if-bound)',s)
+        self.assertTrue(s.endswith('block drop quick all\n'))
+        self.assertNotIn('utun20',pf_rules(p))
+        with self.assertRaises(ValueError): pf_rules(p,'utun20; pass all')
+    def test_http(self):
+        import app
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG=Path(d); s=app.State(offline=True); server=app.Server(s); t=threading.Thread(target=server.serve_forever,daemon=True); t.start()
+            try:
+                with urllib.request.urlopen(server.url) as r: self.assertIn(b'FreeVPN',r.read()); self.assertIn("default-src 'none'",r.headers['Content-Security-Policy'])
+                def request(path,headers={},data=None): return urllib.request.urlopen(urllib.request.Request(server.url+path,headers=headers,data=data))
+                with self.assertRaises(urllib.error.HTTPError) as ctx: request('api/state'); self.assertEqual(ctx.exception.code,404)
+                with request('api/state',{'X-FreeVPN':server.token}) as r: self.assertTrue(json.load(r)['offline'])
+                with self.assertRaises(urllib.error.HTTPError) as ctx: request('api/refresh',{'X-FreeVPN':server.token,'Origin':'https://malicious.test','Content-Type':'application/json'},b'{}')
+                self.assertEqual(ctx.exception.code,403)
+                with request('api/refresh',{'X-FreeVPN':server.token,'Origin':server.origin,'Content-Type':'application/json'},b'{}') as r: self.assertTrue(json.load(r)['ok'])
+                with self.assertRaises(urllib.error.HTTPError) as ctx: request('api/password/add',{'X-FreeVPN':server.token,'Origin':server.origin,'Content-Type':'application/json'},b'{"label":"test","digest":"'+b'A'*40+b'"}')
+                self.assertEqual(ctx.exception.code,400)
+            finally: server.shutdown(); server.server_close()
+    def test_vault(self):
+        import app
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG=Path(d); v=app.Vault(); secrets={}
+            def keyring(action,id,value=None):
+                if action=='store': secrets[id]=value
+                elif action=='lookup': return secrets[id]
+                else: secrets.pop(id,None)
+            v.secret=keyring; fingerprint=password_digest('fixture secret'); id=v.add('Fixture',fingerprint); self.assertEqual(secrets[id],fingerprint); self.assertNotIn(fingerprint,v.path.read_text()); self.assertNotIn('fixture secret',v.path.read_text()); self.assertEqual(v.snapshot()[0]['label'],'Fixture'); v.remove(id); self.assertFalse(v.snapshot()); self.assertFalse(secrets)
+if __name__=='__main__': unittest.main(verbosity=2)

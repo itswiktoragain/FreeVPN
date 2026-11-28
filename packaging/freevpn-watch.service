@@ -1,0 +1,9 @@
+[Unit]
+Description=FreeVPN password breach check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/freevpn --watch-once
+TimeoutStartSec=30min
+NoNewPrivileges=true
+PrivateTmp=true

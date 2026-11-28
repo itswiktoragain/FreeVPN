@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=FreeVPN
+Comment=Protected VPN tunnels and password breach monitoring
+Exec=freevpn
+Icon=freevpn
+Type=Application
+Categories=Network;Security;
+Terminal=false
+StartupNotify=true

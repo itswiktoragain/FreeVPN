@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Elevated native OpenVPN controller. Never execute directives from remote profiles."""
+import ctypes, json, os, platform, re, secrets, shutil, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+from core import parse_ovpn
+WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'; BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
+ANCHOR='com.apple/000-freevpn'; TAP='FreeVPN'; EXPECTED_FILTERS=14
+
+def home():
+    if WIN:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders') as k: base=Path(winreg.QueryValueEx(k,'Common AppData')[0])
+        return base/'FreeVPN'
+    return Path('/var/run/freevpn-desktop')
+ROOT=home(); PRIVATE=ROOT/'private'; STATUS=ROOT/'status.json'; SESSION=PRIVATE/'session.json'
+
+def cmd(args,timeout=25,check=True,input=None):
+    r=subprocess.run([str(x) for x in args],input=input,text=True,capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
+    if check and r.returncode: raise RuntimeError((r.stderr or r.stdout or 'Command failed').strip()[-500:])
+    return r
+
+def safe_dir():
+    if WIN:
+        import win32file,win32security,ntsecuritycon,pywintypes
+        admins=win32security.ConvertStringSidToSid('S-1-5-32-544'); system=win32security.ConvertStringSidToSid('S-1-5-18'); users=win32security.ConvertStringSidToSid('S-1-5-32-545')
+        def secure(p,readable):
+            sddl='O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'+('(A;OICI;FRFX;;;BU)' if readable else '')
+            if not p.exists():
+                sd=win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(sddl,win32security.SDDL_REVISION_1)
+                attrs=pywintypes.SECURITY_ATTRIBUTES(); attrs.SECURITY_DESCRIPTOR=sd
+                try: win32file.CreateDirectory(str(p),attrs)
+                except pywintypes.error as e:
+                    if e.winerror!=183: raise
+            if not p.is_dir() or p.is_symlink() or getattr(p.stat(follow_symlinks=False),'st_file_attributes',0)&0x400: raise RuntimeError('Unsafe FreeVPN data directory')
+            sd=win32security.GetNamedSecurityInfo(str(p),win32security.SE_FILE_OBJECT,win32security.OWNER_SECURITY_INFORMATION|win32security.DACL_SECURITY_INFORMATION)
+            if sd.GetSecurityDescriptorOwner() not in (admins,system): raise RuntimeError('FreeVPN state directory is not administrator-owned; inspect it before removing it')
+            acl=sd.GetSecurityDescriptorDacl()
+            if acl is None: raise RuntimeError('FreeVPN directory has an unrestricted ACL')
+            for i in range(acl.GetAceCount()):
+                ace=acl.GetAce(i); typ=ace[0][0]; mask=ace[1]; sid=ace[-1]
+                if typ!=win32security.ACCESS_ALLOWED_ACE_TYPE or not (sid in (admins,system) or readable and sid==users and not mask & (0x40000000|0x10000000|ntsecuritycon.FILE_GENERIC_WRITE & ~ntsecuritycon.FILE_GENERIC_READ|ntsecuritycon.WRITE_DAC|ntsecuritycon.WRITE_OWNER|ntsecuritycon.DELETE|0x40)):
+                    raise RuntimeError('Unexpected permissions on FreeVPN state directory; inspect it before removing it')
+        secure(ROOT,True); secure(PRIVATE,False)
+    else:
+        for p,mode in ((ROOT,0o755),(PRIVATE,0o700)):
+            if p.exists() and (p.is_symlink() or p.stat().st_uid!=0): raise RuntimeError('Unsafe FreeVPN state directory')
+            p.mkdir(exist_ok=True,mode=mode); p.chmod(mode)
+
+def write(path,content,mode=0o600):
+    # All paths are inside admin-owned directories. Atomic replacement of state.
+    fd,n=tempfile.mkstemp(dir=path.parent,prefix='.freevpn-')
+    with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(content)
+    if not WIN: os.chmod(n,mode)
+    os.replace(n,path)
+
+def status(state,**kw): write(STATUS,json.dumps(dict(state=state,**kw)),0o644)
+def save(s): write(SESSION,json.dumps(s))
+def load():
+    try: return json.loads(SESSION.read_text())
+    except FileNotFoundError: return {}
+
+def openvpn():
+    if WIN:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\Microsoft\Windows\CurrentVersion') as k: pf=Path(winreg.QueryValueEx(k,'ProgramFilesDir')[0])
+        choices=[pf/'OpenVPN'/'bin'/'openvpn.exe']
+    else: choices=[Path(p) for p in ('/opt/homebrew/sbin/openvpn','/usr/local/sbin/openvpn','/opt/homebrew/bin/openvpn','/usr/local/bin/openvpn')]
+    exe=next((x for x in choices if x.is_file()),None)
+    if not exe: raise RuntimeError('Install OpenVPN Community 2.6+ first (Windows installer or brew install openvpn).')
+    v=cmd([exe,'--version']).stdout
+    if not re.search(r'OpenVPN (?:2\.[6-9]|[3-9]\.)',v): raise RuntimeError('OpenVPN 2.6 or newer required')
+    return str(exe)
+
+def guard_bin():
+    p=BASE/'native_guard.exe'
+    if not p.is_file(): raise RuntimeError('Windows WFP helper is missing')
+    return p
+
+def wfp_status(): return int(cmd([guard_bin(),'status']).stdout.strip())
+def tap(exe):
+    ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+    code="Get-NetAdapter -Name 'FreeVPN' -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceDescription"
+    def description(): return cmd([ps,'-NoProfile','-NonInteractive','-Command',code]).stdout.strip()
+    name=description()
+    if not name:
+        tool=Path(exe).with_name('tapctl.exe')
+        if not tool.is_file(): raise RuntimeError('Install the TAP-Windows6 driver from the OpenVPN installer.')
+        cmd([tool,'create','--name',TAP,'--hwid','tap0901'],60); name=description()
+    if not re.search(r'TAP-Windows',name,re.I): raise RuntimeError('FreeVPN adapter is not a dedicated TAP-Windows adapter')
+    return TAP
+
+def pf_rules(profile,iface=None):
+    ip=profile['ip']; port=profile['port']; proto=profile['proto']
+    assert proto in ('tcp','udp') and re.fullmatch(r'[0-9.]+',ip) and 1<=port<=65535
+    lines=['pass quick on lo0 all no state']
+    if iface:
+        if not re.fullmatch(r'utun\d+',iface): raise ValueError('Invalid utun')
+        lines+=['pass quick on '+iface+' inet all keep state (if-bound)']
+    lines += [f'pass out quick inet proto {proto} from any to {ip} port {port} keep state (if-bound)','block drop quick all']
+    return '\n'.join(lines)+'\n'
+
+def pf_set(profile,iface=None):
+    rules=pf_rules(profile,iface); cmd(['/sbin/pfctl','-a',ANCHOR,'-n','-f','-'],input=rules); cmd(['/sbin/pfctl','-a',ANCHOR,'-f','-'],input=rules)
+    active=cmd(['/sbin/pfctl','-a',ANCHOR,'-sr']).stdout
+    if 'block drop quick all' not in active: raise RuntimeError('PF guard rules not found')
+
+def pf_preflight():
+    rules=[x.strip() for x in cmd(['/sbin/pfctl','-sr']).stdout.splitlines() if x.strip()]
+    if not rules or not re.fullmatch(r'anchor "com\.apple/\*"(?: all)?',rules[0]): raise RuntimeError('Unsupported macOS PF root rules. FreeVPN will not replace your firewall.')
+    if any(' quick ' in ' '+x+' ' for x in rules[:1]): raise RuntimeError('Unexpected PF root filter')
+    # The wildcard anchor must be first, and our anchor must precede existing sibling anchors.
+    others=cmd(['/sbin/pfctl','-a','com.apple','-s','Anchors'],check=False).stdout.splitlines()
+    for x in others:
+        name=x.strip().strip('"').split('/')[-1]
+        if name and name!='000-freevpn' and name<'000-freevpn': raise RuntimeError('An earlier PF anchor might bypass protection')
+    if cmd(['/sbin/pfctl','-a',ANCHOR,'-sr'],check=False).stdout.strip(): raise RuntimeError('Existing FreeVPN guard; unlock first')
+
+def pf_lock(profile,s):
+    pf_preflight(); pf_set(profile); r=cmd(['/sbin/pfctl','-E']); m=re.search(r'Token\s*:\s*(\d+)',r.stdout+r.stderr,re.I)
+    if not m: raise RuntimeError('PF was enabled but its reference token could not be read; use recovery instructions.')
+    s['pf_token']=m.group(1); save(s)
+    cmd(['/sbin/pfctl','-F','states'])
+    if 'Status: Enabled' not in cmd(['/sbin/pfctl','-s','info']).stdout: raise RuntimeError('PF is not enabled')
+
+def dns_mac(s):
+    services=cmd(['/usr/sbin/networksetup','-listallnetworkservices']).stdout.splitlines()[1:]; saved=[]
+    for name in services:
+        if not name or name.startswith('*'): continue
+        dns=cmd(['/usr/sbin/networksetup','-getdnsservers',name]).stdout.strip().splitlines(); ips=[]
+        import ipaddress
+        for x in dns:
+            try: ips.append(str(ipaddress.ip_address(x.strip())))
+            except ValueError: pass
+        saved.append([name,ips])
+    s['dns']=saved; save(s)
+    for name,_ in saved: cmd(['/usr/sbin/networksetup','-setdnsservers',name,'1.1.1.1','1.0.0.1'])
+
+def restore_dns(s):
+    if MAC:
+        for name,ips in s.get('dns',[]): cmd(['/usr/sbin/networksetup','-setdnsservers',name,*(ips or ['Empty'])])
+
+def management(s,action):
+    with socket.create_connection(('127.0.0.1',s['mgmt_port']),timeout=2) as sock:
+        sock.settimeout(3); buf=b''
+        while b'ENTER PASSWORD:' not in buf and len(buf)<4096:
+            p=sock.recv(512)
+            if not p: raise RuntimeError('Management socket closed')
+            buf+=p
+        if b'ENTER PASSWORD:' not in buf: raise RuntimeError('Management authentication unavailable')
+        sock.sendall((s['mgmt_secret']+'\n').encode()); buf=b''
+        while b'SUCCESS: password is correct' not in buf and len(buf)<4096:
+            p=sock.recv(512)
+            if not p: raise RuntimeError('Management authentication failed')
+            buf+=p
+        if b'SUCCESS: password is correct' not in buf: raise RuntimeError('Management authentication failed')
+        sock.sendall((action+'\n').encode())
+        if action.startswith('signal'): return ''
+        buf=b''
+        while b'END' not in buf and len(buf)<64000:
+            p=sock.recv(8192)
+            if not p: break
+            buf+=p
+        return buf.decode(errors='replace')
+
+def pid_alive(s):
+    pid=s.get('pid')
+    if not isinstance(pid,int) or pid<1:return False
+    if WIN:
+        ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+        r=cmd([ps,'-NoProfile','-NonInteractive','-Command',f'(Get-CimInstance Win32_Process -ErrorAction Stop -Filter "ProcessId={pid}").ExecutablePath'])
+        return r.stdout.strip().lower()==s.get('exe','').lower()
+    r=cmd(['/bin/ps','-p',str(pid),'-o','comm='],check=False)
+    return r.returncode==0 and Path(r.stdout.strip()).name=='openvpn'
+
+def stop(s):
+    if not s.get('pid') and (PRIVATE/'pid').is_file():
+        try: s['pid']=int((PRIVATE/'pid').read_text().strip())
+        except ValueError: pass
+    if pid_alive(s):
+        try: management(s,'signal SIGTERM')
+        except Exception:
+            if MAC: os.kill(s['pid'],15)
+            else: raise RuntimeError('OpenVPN management unavailable. Stop OpenVPN before unlocking.')
+        end=time.monotonic()+15
+        while time.monotonic()<end and pid_alive(s): time.sleep(.5)
+        if pid_alive(s): raise RuntimeError('OpenVPN is still running; firewall remains locked')
+    restore_dns(s)
+
+def connect(req):
+    if load(): raise RuntimeError('Existing session; disconnect or unlock first')
+    if req.get('kind')!='openvpn': raise ValueError('WireGuard import is supported on Linux only in this preview')
+    profile=parse_ovpn(req['raw'],req['ip'],req.get('legacy') is True); exe=openvpn()
+    if WIN:
+        if wfp_status(): raise RuntimeError('An existing FreeVPN WFP guard is installed; unlock first')
+        iface=tap(exe)
+    else:
+        used=cmd(['/sbin/ifconfig','-l']).stdout.split(); iface=next((f'utun{i}' for i in range(20,99) if f'utun{i}' not in used),None)
+        if not iface: raise RuntimeError('No available utun interface')
+        pf_preflight()
+    with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+    s=dict(exe=exe,iface=iface,country=str(req.get('country','Relay'))[:80],endpoint=profile['ip'],mgmt_port=port,mgmt_secret=secrets.token_hex(24)); save(s)
+    status('connecting',locked=False,country=s['country'],endpoint=s['endpoint'],preview=True)
+    guard=False
+    try:
+        if WIN:
+            cmd([guard_bin(),'lock',profile['ip'],profile['port'],profile['proto'],iface,exe]); guard=True
+            if wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Incomplete WFP guard')
+        else:
+            guard=True; pf_lock(profile,s)
+        status('connecting',locked=True,country=s['country'],endpoint=s['endpoint'],preview=True)
+        conf=profile['config'].replace('dev freevpn0','dev tun' if WIN else 'dev '+iface).replace('auth-user-pass /run/freevpn/credentials','auth-user-pass "'+str(PRIVATE/'credentials').replace('\\','/')+'"')
+        if WIN: conf+='windows-driver tap-windows6\ndev-node FreeVPN\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 1.0.0.1\nblock-outside-dns\n'
+        write(PRIVATE/'profile.ovpn',conf); write(PRIVATE/'credentials','vpn\nvpn\n'); write(PRIVATE/'management',s['mgmt_secret']+'\n'); write(PRIVATE/'log',''); (PRIVATE/'pid').unlink(missing_ok=True)
+        args=[exe,'--config',str(PRIVATE/'profile.ovpn'),'--log',str(PRIVATE/'log'),'--writepid',str(PRIVATE/'pid'),'--management','127.0.0.1',str(port),str(PRIVATE/'management')]
+        if WIN:
+            proc=subprocess.Popen(args,creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL); s['pid']=proc.pid; save(s)
+        else:
+            cmd(args+['--daemon'],20)
+            for i in range(20):
+                if (PRIVATE/'pid').is_file(): break
+                time.sleep(.1)
+            s['pid']=int((PRIVATE/'pid').read_text()); save(s)
+        end=time.monotonic()+60
+        while time.monotonic()<end:
+            log=(PRIVATE/'log').read_text(errors='replace')[-10000:]
+            if 'Initialization Sequence Completed' in log: break
+            if not pid_alive(s) or 'AUTH_FAILED' in log or 'VERIFY ERROR' in log: raise RuntimeError('Relay rejected the connection: '+log[-300:])
+            time.sleep(.5)
+        else: raise RuntimeError('Relay timed out')
+        if MAC:
+            route=cmd(['/sbin/route','-n','get','1.1.1.1']).stdout
+            if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found')
+            pf_set(profile,iface); dns_mac(s)
+        else:
+            ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+            route=cmd([ps,'-NoProfile','-NonInteractive','-Command',"(Find-NetRoute -RemoteIPAddress 1.1.1.1 | Where-Object InterfaceAlias | Select-Object -ExpandProperty InterfaceAlias -Unique)"]).stdout.splitlines()
+            if iface not in [x.strip() for x in route] or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
+        status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,preview=True)
+    except Exception as e:
+        try: stop(s)
+        except Exception: pass
+        # A guard that may have been partly installed must remain available for explicit recovery.
+        if not guard:
+            try: guard=bool(wfp_status()) if WIN else bool(cmd(['/sbin/pfctl','-a',ANCHOR,'-sr'],check=False).stdout.strip())
+            except Exception: guard=True
+        if not guard:
+            for p in PRIVATE.iterdir():
+                if p.is_file(): p.unlink()
+        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],preview=True); raise
+
+def disconnect():
+    s=load(); status('disconnecting',locked=True,preview=True)
+    try:
+        if s: stop(s)
+        if WIN:
+            cmd([guard_bin(),'unlock']);
+            if wfp_status(): raise RuntimeError('WFP guard remains installed')
+        else:
+            cmd(['/sbin/pfctl','-a',ANCHOR,'-F','rules'])
+            if s.get('pf_token'): cmd(['/sbin/pfctl','-X',s['pf_token']])
+        for p in PRIVATE.iterdir():
+            if p.is_file(): p.unlink()
+        status('idle',locked=False,preview=True)
+    except Exception as e: status('locked',locked=True,error=str(e)[:500],preview=True); raise
+
+def main():
+    if not (WIN or MAC): raise RuntimeError('Unsupported platform')
+    if WIN:
+        if not ctypes.windll.shell32.IsUserAnAdmin(): raise RuntimeError('Administrator required')
+    elif os.geteuid()!=0: raise RuntimeError('Administrator required')
+    safe_dir(); global INITIALIZED; INITIALIZED=True; action=sys.argv[1]
+    # Interprocess guard against overlapping elevated requests.
+    if WIN:
+        import win32event
+        mutex=win32event.CreateMutex(None,False,'Global\\FreeVPNNativeController')
+        if win32event.WaitForSingleObject(mutex,0) not in (0,0x80): raise RuntimeError('Operation already active')
+    else:
+        import fcntl
+        lock=open(ROOT/'lock','a'); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if action=='connect':
+        p=Path(sys.argv[2])
+        with p.open('rb') as f: data=f.read(200001)
+        if len(data)>200000: raise ValueError('Profile too large')
+        connect(json.loads(data))
+    elif action=='disconnect': disconnect()
+    else: raise ValueError('Unknown action')
+INITIALIZED=False
+if __name__=='__main__':
+    try: main()
+    except Exception as e:
+        if INITIALIZED:
+            try:
+                current=json.loads(STATUS.read_text()) if STATUS.is_file() else {'state':'idle','locked':False,'preview':True}
+                current['error']=str(e)[:500]; write(STATUS,json.dumps(current),0o644)
+            except Exception: pass
+        if sys.stderr: print(str(e),file=sys.stderr)
+        sys.exit(1)
