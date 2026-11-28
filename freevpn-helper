@@ -77,7 +77,7 @@ def connect(req):
             else: raise RuntimeError('WireGuard peer did not complete a handshake')
         else:
             conf=RUN/'openvpn.conf'; log=RUN/'openvpn.log'; write(conf,profile['config']); write(RUN/'credentials','vpn\nvpn\n'); write(log,'')
-            run(['systemd-run','--unit=freevpn-openvpn','--collect','--property=Type=simple','/usr/sbin/openvpn','--config',str(conf),'--log',str(log)],timeout=20)
+            run(['systemd-run','--unit=freevpn-openvpn','--collect','--property=Type=simple','/usr/lib/freevpn/engine/openvpn','--config',str(conf),'--log',str(log)],timeout=20)
             end=time.monotonic()+55
             while time.monotonic()<end:
                 s=log.read_text(errors='replace')[-10000:]

@@ -3,10 +3,10 @@
 The first public release, by Wiktor Laskowski. The redesigned local HTML interface uses the same accent (#1d6982) and separate networking engine on Linux, Windows and macOS.
 
 ## Downloads
-- Windows x64: Setup EXE (recommended), or portable ZIP. Install OpenVPN Community 2.6+ including TAP-Windows6, and the Microsoft Edge WebView2 Runtime if it is absent. The native WFP firewall is experimental.
-- macOS Apple Silicon (`arm64`) and Intel (`x64`): DMG or app ZIP. Install OpenVPN 2.6+ (for example via Homebrew). Uses the system WKWebView. Native PF/DNS changes are experimental. The application is ad-hoc signed, not Apple-notarized.
-- Debian/Ubuntu/Linux Mint: DEB package. Linux offers OpenVPN, imported WireGuard profiles and the existing nftables guard.
-- Source and SHA-256 checksums are included.
+- Windows x64: Setup EXE (recommended), or portable ZIP. The official signed OpenVPN Community engine/TAP-Windows6 MSI is bundled and automatically installed by Setup or on first connection. WebView2 Runtime is still needed if absent. The native WFP firewall is experimental.
+- macOS Apple Silicon (`arm64`) and Intel (`x64`): DMG or app ZIP. OpenVPN and its non-system libraries are bundled; no separate installation or Homebrew required. Uses the system WKWebView. Native PF/DNS changes are experimental. The application is ad-hoc signed, not Apple-notarized.
+- Ubuntu 24.04/Linux Mint 22.x compatible x86-64: DEB package with a private OpenVPN executable, imported WireGuard profiles and the existing nftables guard; no external OpenVPN package dependency.
+- Source, engine provenance/source archives and SHA-256 checksums are included. Windows driver provisioning, macOS engine bundling and Linux runtime tests run in CI; live tunnels and real-device firewall behavior remain experimental.
 
 Modern OpenVPN encryption defaults to AEAD/TLS 1.2+, with no automatic downgrade; some VPN Gate relays may reject it. Password Watch uses Pwned Passwords without an API key, saves the full SHA-1 fingerprint only in the OS credential vault, and can schedule checks while logged in. Neither VPN relay availability nor password database completeness is guaranteed.
 

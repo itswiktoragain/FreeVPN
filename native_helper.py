@@ -59,16 +59,51 @@ def load():
     try: return json.loads(SESSION.read_text())
     except FileNotFoundError: return {}
 
+def engine_version(exe):
+    if not exe.is_file(): return False
+    try:
+        v=cmd([exe,'--version']).stdout
+        return bool(re.search(r'OpenVPN (?:2\.(?:[6-9]|\d{2,})\.|[3-9]\.)',v))
+    except (OSError,RuntimeError,subprocess.TimeoutExpired): return False
+
+def windows_engine_path():
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\Microsoft\Windows\CurrentVersion') as k: pf=Path(winreg.QueryValueEx(k,'ProgramFilesDir')[0])
+    return pf/'OpenVPN'/'bin'/'openvpn.exe'
+
+def provision_windows():
+    """Install the signed, bundled upstream MSI when engine/TAP is absent."""
+    import hashlib
+    if wfp_status() or load(): raise RuntimeError('Disconnect and unlock FreeVPN before installing its networking engine.')
+    exe=windows_engine_path()
+    if engine_version(exe):
+        try:
+            tap(str(exe)); return str(exe)
+        except (RuntimeError,OSError,subprocess.TimeoutExpired):
+            pass
+    msi=BASE/'engine'/'OpenVPN.msi'; metadata=BASE/'engine'/'engine.json'
+    if not msi.is_file() or not metadata.is_file(): raise RuntimeError('Bundled networking engine is missing. Reinstall FreeVPN or extract the entire release ZIP.')
+    info=json.loads(metadata.read_text(encoding='utf-8')); digest=hashlib.sha256()
+    with msi.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''): digest.update(chunk)
+    if not secrets.compare_digest(digest.hexdigest().lower(),str(info.get('sha256','')).lower()): raise RuntimeError('Bundled OpenVPN installer checksum mismatch.')
+    ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+    script="$s=Get-AuthenticodeSignature -LiteralPath '"+str(msi).replace("'","''")+"'; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'OpenVPN') { exit 1 }"
+    cmd([ps,'-NoProfile','-NonInteractive','-Command',script],60)
+    installer=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'msiexec.exe'
+    result=cmd([installer,'/i',msi,'ADDLOCAL=ALL','/qn','/norestart'],timeout=300,check=False)
+    if result.returncode not in (0,3010,1641): raise RuntimeError('Bundled OpenVPN setup failed (Windows Installer code '+str(result.returncode)+').')
+    if not engine_version(exe): raise RuntimeError('Networking engine is not available after installation. Restart Windows and retry FreeVPN.')
+    try: tap(str(exe))
+    except (RuntimeError,OSError,subprocess.TimeoutExpired) as e:
+        if result.returncode in (3010,1641): raise RuntimeError('Windows requires a restart to finish installing the VPN driver.') from e
+        raise
+    return str(exe)
+
 def openvpn():
-    if WIN:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'SOFTWARE\Microsoft\Windows\CurrentVersion') as k: pf=Path(winreg.QueryValueEx(k,'ProgramFilesDir')[0])
-        choices=[pf/'OpenVPN'/'bin'/'openvpn.exe']
-    else: choices=[Path(p) for p in ('/opt/homebrew/sbin/openvpn','/usr/local/sbin/openvpn','/opt/homebrew/bin/openvpn','/usr/local/bin/openvpn')]
-    exe=next((x for x in choices if x.is_file()),None)
-    if not exe: raise RuntimeError('Install OpenVPN Community 2.6+ first (Windows installer or brew install openvpn).')
-    v=cmd([exe,'--version']).stdout
-    if not re.search(r'OpenVPN (?:2\.[6-9]|[3-9]\.)',v): raise RuntimeError('OpenVPN 2.6 or newer required')
+    if WIN: return provision_windows()
+    exe=BASE.parent/'Frameworks'/'freevpn-engine'/'openvpn'
+    if not engine_version(exe): raise RuntimeError('The bundled FreeVPN OpenVPN engine is missing or damaged. Reinstall the app.')
     return str(exe)
 
 def guard_bin():
@@ -84,7 +119,7 @@ def tap(exe):
     name=description()
     if not name:
         tool=Path(exe).with_name('tapctl.exe')
-        if not tool.is_file(): raise RuntimeError('Install the TAP-Windows6 driver from the OpenVPN installer.')
+        if not tool.is_file(): raise RuntimeError('The bundled TAP-Windows6 driver is not available; FreeVPN will try to provision it.')
         cmd([tool,'create','--name',TAP,'--hwid','tap0901'],60); name=description()
     if not re.search(r'TAP-Windows',name,re.I): raise RuntimeError('FreeVPN adapter is not a dedicated TAP-Windows adapter')
     return TAP
@@ -283,6 +318,7 @@ def main():
         if len(data)>200000: raise ValueError('Profile too large')
         connect(json.loads(data))
     elif action=='disconnect': disconnect()
+    elif action=='provision' and WIN: provision_windows()
     else: raise ValueError('Unknown action')
 INITIALIZED=False
 if __name__=='__main__':
