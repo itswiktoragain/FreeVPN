@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import base64,csv,hashlib,ipaddress,re,socket,ssl,urllib.request,urllib.parse,configparser
-VERSION='1.1'
+VERSION='1.1.1'
 API='https://www.vpngate.net/api/iphone/'
 HIBP='https://api.pwnedpasswords.com/range/'
 IFACE='freevpn0'
@@ -37,13 +37,27 @@ def parse_ovpn(raw,ip,legacy=False):
     proto=(remote[2] if len(remote)>2 else opt('proto') or 'udp').lower()
     proto={'tcp':'tcp4-client','tcp4':'tcp4-client','tcp-client':'tcp4-client','tcp4-client':'tcp4-client','udp':'udp4','udp4':'udp4'}.get(proto)
     if not proto: raise ValueError('Unsupported protocol')
-    # AEAD only by default; no silent legacy fallback or compression.
-    ciphers='AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM'
-    auth='SHA256'; extra=[]
+    # SoftEther/VPN Gate peers can use the cipher advertised in OpenVPN's
+    # option string instead of negotiating IV_CIPHERS. Specify a real AEAD
+    # cipher and an AEAD-only fallback, not OpenVPN's historical BF-CBC OCC default.
+    modern=('AES-256-GCM','CHACHA20-POLY1305','AES-128-GCM')
+    allowed=modern+('AES-128-CBC','AES-256-CBC')
+    advertised=(opt('cipher') or 'AES-128-CBC').upper()
+    digest=(opt('auth') or 'SHA1').upper()
+    ciphers=list(modern)
+    cipher=advertised if advertised in modern else modern[0]
+    auth='SHA256'
     if legacy:
-        cipher=(opt('cipher') or 'AES-128-CBC').upper(); digest=(opt('auth') or 'SHA1').upper()
-        if cipher not in ('AES-128-CBC','AES-256-CBC','AES-128-GCM','AES-256-GCM','CHACHA20-POLY1305') or digest not in ('SHA1','SHA256','SHA384','SHA512'): raise ValueError('Unsupported legacy cipher or digest')
-        if cipher.endswith('-CBC'): ciphers+=':'+cipher; extra+=['data-ciphers-fallback '+cipher,'cipher '+cipher]; auth=digest
+        if advertised not in allowed or digest not in ('SHA1','SHA256','SHA384','SHA512'): raise ValueError('Unsupported compatibility cipher or digest')
+        cipher=advertised
+        if cipher not in ciphers: ciphers.append(cipher)
+        if cipher.endswith('-CBC'): auth=digest
+    # tls-auth HMAC is independent of the authenticated data-channel cipher.
+    if re.search(r'^[ \t]*<tls-auth>[ \t]*$',raw,re.M|re.I):
+        if digest not in ('SHA1','SHA256','SHA384','SHA512'): raise ValueError('Unsupported TLS authentication digest')
+        auth=digest
+    extra=['cipher '+cipher,'data-ciphers-fallback '+cipher]
+    ciphers=':'.join(ciphers)
     out=['client','dev '+IFACE,'dev-type tun','proto '+proto,f'remote {ip} {int(remote[1])}','nobind','persist-key','persist-tun','connect-retry 2 5','connect-retry-max 3','verb 3','auth-nocache','data-ciphers '+ciphers,'auth '+auth,'tls-version-min 1.2','tls-cert-profile preferred','remote-cert-tls server','allow-compression no','disable-dco','redirect-gateway def1','pull-filter ignore "redirect-gateway"','pull-filter ignore "redirect-private"','pull-filter ignore "dhcp-option"','pull-filter ignore "route-ipv6"','pull-filter ignore "ifconfig-ipv6"','pull-filter ignore "route "','script-security 1',*extra]
     for tag in ('ca','cert','key','tls-auth','tls-crypt'):
         block=re.search(r'^\s*<'+tag+r'>\s*\n(.*?)^\s*</'+tag+r'>\s*$',raw,re.M|re.S|re.I)
@@ -54,9 +68,30 @@ def parse_ovpn(raw,ip,legacy=False):
         if not body or any(x in body for x in ('<','>','\x00')) or len(body)>50000 or any(ord(c)<32 and c not in '\r\n\t' for c in body): raise ValueError('Malformed inline certificate')
         out.extend(['<'+tag+'>',body,'</'+tag+'>'])
     if opt('key-direction') in ('0','1'): out.append('key-direction '+opt('key-direction'))
-    auth_user=bool(re.search(r'^\s*auth-user-pass(?:[ \t]|$)',raw,re.M|re.I))
-    if auth_user: out.append('auth-user-pass /run/freevpn/credentials')
+    # The VPN Gate directory is a public service, not a generic profile import.
+    # Always send its public guest credentials; the downloaded file can omit
+    # auth-user-pass even when the relay expects password authentication.
+    # Never trust a profile-supplied credential file path or username/password.
+    out.append('auth-user-pass /run/freevpn/credentials')
     return {'config':'\n'.join(out)+'\n','ip':ip,'port':int(remote[1]),'proto':'tcp' if proto.startswith('tcp') else 'udp','kind':'openvpn','legacy':legacy}
+
+class RelayError(RuntimeError):
+    def __init__(self,code,message):
+        super().__init__(message)
+        self.code=code
+
+def openvpn_failure(log):
+    """Classify a relay's actual reply; do not treat all AUTH_FAILED as cipher errors."""
+    s=log.lower()
+    if any(x in s for x in ('no shared cipher','data channel cipher negotiation failed','failed to negotiate cipher','no common cipher','cipher negotiation failed')):
+        return RelayError('cipher','The relay rejected the encryption policy. Unlock, choose a different relay, or explicitly enable Compatibility for this older server.')
+    if 'verify error' in s or 'certificate verify failed' in s or 'certificate verification failed' in s:
+        return RelayError('certificate','The relay certificate did not pass verification. Unlock and choose another relay. Certificate checks remain enabled.')
+    if 'auth_failed' in s:
+        return RelayError('auth','The relay rejected the public VPN Gate login (AUTH_FAILED). Unlock and try a different relay. If this keeps happening, try the explicit Compatibility policy.')
+    if 'tls error' in s or 'tls handshake failed' in s:
+        return RelayError('tls','The relay could not establish a trusted TLS connection. Unlock and try another relay.')
+    return None
 
 def parse_feed(raw):
     lines=raw.decode('utf-8-sig','replace').splitlines(); start=next((i for i,x in enumerate(lines) if x.startswith('#HostName,')),None)

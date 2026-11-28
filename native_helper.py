@@ -3,7 +3,7 @@
 import ctypes, json, os, platform, re, secrets, shutil, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import contextmanager
-from core import parse_ovpn
+from core import parse_ovpn,openvpn_failure,RelayError
 WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'; BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
 ANCHOR='com.apple/000-freevpn'; TAP='FreeVPN'; EXPECTED_FILTERS=14
 WINDOWS_MSI_SHA256='d050efadc6cabc4e304eb810dd7fedfc54b859d34730ab9cdcb22d61eb86ab7a'
@@ -376,16 +376,19 @@ def connect(req):
         while time.monotonic()<end:
             log=(PRIVATE/'log').read_text(errors='replace')[-10000:]
             if 'Initialization Sequence Completed' in log: break
-            if not pid_alive(s) or 'AUTH_FAILED' in log or 'VERIFY ERROR' in log: raise RuntimeError('Relay rejected the connection: '+log[-300:])
+            failure=openvpn_failure(log)
+            if failure: raise failure
+            if not pid_alive(s): raise RelayError('exited','The VPN engine stopped before the tunnel was established. Unlock and try another relay. Diagnostic log is in the protected FreeVPN state directory.')
             time.sleep(.5)
-        else: raise RuntimeError('Relay timed out')
+        else: raise RelayError('timeout','The relay did not finish connecting. Unlock and try another location.')
         if MAC:
             route=cmd(['/sbin/route','-n','get','1.1.1.1']).stdout
             if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found')
             pf_set(profile,iface); dns_mac(s)
         else:
             if windows_route_alias().casefold()!=iface.casefold() or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
-        status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,preview=True)
+        m=re.findall(r"Data Channel: cipher '([^']+)'",log)
+        status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,legacy=profile['legacy'],cipher=m[-1] if m else '',preview=True)
     except Exception as e:
         try: stop(s)
         except Exception: pass
@@ -396,7 +399,7 @@ def connect(req):
         if not guard:
             for p in PRIVATE.iterdir():
                 if p.is_file(): p.unlink()
-        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],preview=True); raise
+        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],failure=getattr(e,'code',''),country=s['country'],endpoint=s['endpoint'],legacy=profile['legacy'],preview=True); raise
 
 def disconnect():
     s=load(); status('disconnecting',locked=True,preview=True)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os,sys,tempfile,unittest,base64,json,threading,urllib.request,urllib.error,hashlib,subprocess
 from pathlib import Path
-from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed
+from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure
 RAW='client\nremote vpn.example 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\nup /tmp/bad\nplugin /tmp/bad.so\n'
 KEY=base64.b64encode(b'a'*32).decode()
 WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
@@ -10,6 +10,33 @@ class Tests(unittest.TestCase):
         p=parse_ovpn(RAW,'8.8.8.8'); s=p['config']; self.assertIn('data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM',s); self.assertNotIn('CBC',s); self.assertNotIn('/tmp/bad',s); self.assertIn('tls-version-min 1.2',s); self.assertIn('remote-cert-tls server',s); self.assertIn('allow-compression no',s)
     def test_compat(self):
         p=parse_ovpn(RAW,'8.8.8.8',True); self.assertIn('data-ciphers-fallback AES-128-CBC',p['config']); self.assertTrue(p['legacy'])
+    def test_vpngate_guest_and_nonnegotiating_aead(self):
+        raw=RAW.replace('auth-user-pass\n','')
+        s=parse_ovpn(raw,'8.8.8.8')['config']
+        self.assertIn('auth-user-pass /run/freevpn/credentials\n',s)
+        self.assertIn('\ncipher AES-256-GCM\n',s)
+        self.assertIn('\ndata-ciphers-fallback AES-256-GCM\n',s)
+        self.assertNotIn('CBC',s)
+        self.assertNotIn('BF-CBC',s)
+        self.assertIn('remote-cert-tls server\n',s)
+        self.assertIn('tls-version-min 1.2\n',s)
+        self.assertIn('allow-compression no\n',s)
+        gcm=parse_ovpn(raw.replace('AES-128-CBC','AES-128-GCM'),'8.8.8.8')['config']
+        self.assertIn('\ndata-ciphers-fallback AES-128-GCM\n',gcm)
+        legacy=parse_ovpn(raw,'8.8.8.8',True)['config']
+        self.assertIn('\ncipher AES-128-CBC\n',legacy)
+        self.assertIn('\ndata-ciphers-fallback AES-128-CBC\n',legacy)
+        self.assertIn('\nauth SHA1\n',legacy)
+        self.assertIn('auth-user-pass /run/freevpn/credentials',legacy)
+        arbitrary=parse_ovpn(raw+'\nauth-user-pass /tmp/not-allowed\n','8.8.8.8')['config']
+        self.assertNotIn('/tmp/not-allowed',arbitrary)
+        self.assertEqual(arbitrary.count('auth-user-pass '),1)
+    def test_openvpn_failure(self):
+        self.assertEqual(openvpn_failure('AUTH: Received control message: AUTH_FAILED').code,'auth')
+        self.assertEqual(openvpn_failure('AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)').code,'cipher')
+        self.assertEqual(openvpn_failure('VERIFY ERROR: certificate has expired').code,'certificate')
+        self.assertEqual(openvpn_failure('TLS Error: TLS handshake failed').code,'tls')
+        self.assertIsNone(openvpn_failure('TLS: initial untrusted session promoted to trusted'))
     def test_untrusted_ip(self):
         for ip in ['127.0.0.1','10.0.0.1','192.0.2.1','224.0.0.1','8.8.8.8\nadd rule inet x y accept']:
             with self.assertRaises(ValueError): parse_ovpn(RAW,ip)
@@ -28,7 +55,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): breach_count(digest,lambda *x:b'Not a valid response')
     def test_version(self):
         from core import VERSION
-        self.assertEqual(VERSION,'1.1')
+        self.assertEqual(VERSION,'1.1.1')
     def test_pf_rules(self):
         from native_helper import pf_rules
         p=parse_ovpn(RAW,'8.8.8.8'); s=pf_rules(p,'utun20')
