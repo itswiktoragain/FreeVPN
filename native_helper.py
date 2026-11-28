@@ -324,7 +324,7 @@ def stop(s):
 def connect(req):
     if load(): raise RuntimeError('Existing session; disconnect or unlock first')
     if req.get('kind')!='openvpn': raise ValueError('WireGuard import is supported on Linux only in this preview')
-    attempts=openvpn_attempts(req['raw'],req['ip'],req.get('legacy') is True); profile=attempts[0]; exe=openvpn()
+    attempts=openvpn_attempts(req['raw'],req['ip'],req.get('legacy') is True,req.get('automatic') is True); profile=attempts[0]; exe=openvpn()
     if WIN:
         if wfp_status(): raise RuntimeError('An existing FreeVPN WFP guard is installed; unlock first')
         iface=tap(exe)
@@ -344,7 +344,7 @@ def connect(req):
             guard=True; pf_lock(profile,s)
         stage='handshake'
         for number,profile in enumerate(attempts,1):
-            status('connecting',locked=True,country=s['country'],endpoint=s['endpoint'],preview=True,attempt=number,attempts=len(attempts),cipher=profile['cipher'],auth_method=profile['auth_method'])
+            status('connecting',locked=True,country=s['country'],endpoint=s['endpoint'],preview=True,attempt=number,attempts=len(attempts),cipher=profile['cipher'],auth_method=profile['auth_method'],legacy=profile['legacy'])
             conf=profile['config'].replace('dev freevpn0','dev tun' if WIN else 'dev '+iface).replace('auth-user-pass /run/freevpn/credentials','auth-user-pass "'+str(PRIVATE/'credentials').replace('\\','/')+'"')
             if WIN: conf+='windows-driver tap-windows6\ndev-node FreeVPN\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 1.0.0.1\nblock-outside-dns\n'
             write(PRIVATE/'profile.ovpn',conf); write(PRIVATE/'credentials','vpn\nvpn\n'); write(PRIVATE/'management',s['mgmt_secret']+'\n'); write(PRIVATE/'log',''); (PRIVATE/'pid').unlink(missing_ok=True)

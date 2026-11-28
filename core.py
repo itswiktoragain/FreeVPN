@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import base64,csv,hashlib,ipaddress,re,socket,ssl,urllib.request,urllib.parse,configparser
-VERSION='1.3'
+VERSION='1.4'
 API='https://www.vpngate.net/api/iphone/'
 HIBP='https://api.pwnedpasswords.com/range/'
 IFACE='freevpn0'
@@ -81,18 +81,24 @@ def parse_ovpn(raw,ip,legacy=False,auth_method=None,modern_cipher=None):
     auth_method=auth_method or preferred
     if auth_method not in ('guest','certificate') or (auth_method=='certificate' and not has_cert): raise ValueError('Invalid relay authentication method')
     if auth_method=='guest': out.append('auth-user-pass /run/freevpn/credentials')
-    return {'config':'\n'.join(out)+'\n','ip':ip,'port':int(remote[1]),'proto':'tcp' if proto.startswith('tcp') else 'udp','kind':'openvpn','legacy':legacy,'auth_method':auth_method,'has_cert':has_cert,'cipher':cipher}
+    return {'config':'\n'.join(out)+'\n','ip':ip,'port':int(remote[1]),'proto':'tcp' if proto.startswith('tcp') else 'udp','kind':'openvpn','legacy':legacy,'auth_method':auth_method,'has_cert':has_cert,'cipher':cipher,'advertised_cipher':advertised}
 
-def openvpn_attempts(raw,ip,legacy=False):
-    """Bounded, same-endpoint alternatives. Never downgrade Modern to CBC."""
+def openvpn_attempts(raw,ip,legacy=False,automatic=False):
+    """Bounded, same-endpoint alternatives. CBC fallback is explicit opt-in only."""
+    if legacy and automatic: raise ValueError('Conflicting encryption policies')
     first=parse_ovpn(raw,ip,legacy)
     methods=[first['auth_method']]
     if first['has_cert']: methods.append('guest' if methods[0]=='certificate' else 'certificate')
     ciphers=[first['cipher']]
     if not legacy:
         ciphers.append('AES-256-GCM' if ciphers[0]=='AES-128-GCM' else 'AES-128-GCM')
-    return [parse_ovpn(raw,ip,legacy,auth_method=method,modern_cipher=None if legacy else cipher)
-            for cipher in ciphers for method in methods]
+    plan=[parse_ovpn(raw,ip,legacy,auth_method=method,modern_cipher=None if legacy else cipher)
+          for cipher in ciphers for method in methods]
+    # Automatic must be explicitly selected. Only fall back to the exact
+    # advertised, allowlisted CBC cipher; never to null, Blowfish, or other ciphers.
+    if automatic and first['advertised_cipher'] in ('AES-128-CBC','AES-256-CBC'):
+        plan.extend(parse_ovpn(raw,ip,True,auth_method=method) for method in methods)
+    return plan
 
 def retry_relay_failure(error):
     return isinstance(error,RelayError) and error.code in ('auth','cipher')
@@ -125,7 +131,7 @@ def connection_diagnostic(profile,stage,error,number=0,total=1):
     """Report only structured diagnostics; never expose keys or credentials."""
     code=getattr(error,'code','') or ('route' if stage=='routing' else 'dns' if stage=='dns' else 'guard' if stage=='guard' else 'engine')
     return {'failure':code,'stage':stage,'cipher':profile.get('cipher',''),
-            'auth_method':profile.get('auth_method',''),'legacy':bool(profile.get('legacy')),
+            'auth_method':profile.get('auth_method',''),'legacy':bool(profile.get('legacy')),'advertised_cipher':profile.get('advertised_cipher',''),
             'attempt':number,'attempts':total}
 
 def parse_exit_trace(raw):
@@ -190,8 +196,8 @@ def parse_feed(raw):
             ip=public_ipv4(r['IP']); country=r['CountryLong'].strip()[:60]; code=r['CountryShort'].strip().upper()
             if ip in seen or not country or not re.fullmatch('[A-Z]{2}',code): continue
             profile=base64.b64decode(r['OpenVPN_ConfigData_Base64'],validate=True).decode('utf-8-sig')
-            parse_ovpn(profile,ip)
-            rows.append(dict(ip=ip,country=country,code=code,score=int(r['Score']),ping=int(r['Ping']) if r['Ping'].isdigit() else -1,speed=max(0,int(r['Speed'])),raw=profile)); seen.add(ip)
+            parsed=parse_ovpn(profile,ip)
+            rows.append(dict(ip=ip,country=country,code=code,score=int(r['Score']),ping=int(r['Ping']) if r['Ping'].isdigit() else -1,speed=max(0,int(r['Speed'])),raw=profile,advertised_cipher=parsed['advertised_cipher'])); seen.add(ip)
         except (ValueError,KeyError,TypeError,UnicodeError,AttributeError): continue
     if not rows: raise ValueError('No compatible relay profiles were returned')
     return sorted(rows,key=lambda x:x['score'],reverse=True)

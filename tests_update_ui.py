@@ -8,7 +8,7 @@ with tempfile.TemporaryDirectory() as d:
     app.CONFIG=Path(d)
     s=app.State(offline=True)
     data=s.snapshot()
-    data.update(offline=False,update={'required':True,'version':'1.4','preview':False,'size':20,'phase':'available','busy':False,'progress':0,'message':'','file':''},vpn={'state':'connected','locked':True})
+    data.update(offline=False,update={'required':True,'version':'1.5','preview':False,'size':20,'phase':'available','busy':False,'progress':0,'message':'','file':''},vpn={'state':'connected','locked':True})
     ui=Path(__file__).parent/'ui'
     doc=(ui/'index.html').read_text().replace('<link rel="stylesheet" href="style.css">','<style>'+(ui/'style.css').read_text()+'</style>').replace('<script src="app.js" defer></script>','')
     bridge='<script>const fixture='+json.dumps(data)+';window.calls=[];window.fetch=async(path,opt={})=>{if(opt.method==="POST"){calls.push(path);if(path==="api/update/start"){fixture.update.phase="downloading";fixture.update.busy=true;fixture.update.progress=42;}}return {ok:true,json:async()=>path==="api/state"?structuredClone(fixture):{ok:true}};};</script>'
@@ -29,8 +29,8 @@ with tempfile.TemporaryDirectory() as d:
             assert not errors,errors
             b=page.locator('#update-dialog').bounding_box()
             assert b and all(abs(x-y)<1 for x,y in zip((b['x'],b['y'],b['width'],b['height']),(0,0,width,height))),b
-            assert page.locator('#update-current').inner_text()=='1.3'
-            assert page.locator('#update-new').inner_text()=='1.4'
+            assert page.locator('#update-current').inner_text()=='1.4'
+            assert page.locator('#update-new').inner_text()=='1.5'
             assert page.locator('#update-start').inner_text()=='Disconnect & update'
             page.keyboard.press('Escape'); assert page.locator('#update-dialog').evaluate('(d)=>d.open')
             page.keyboard.press('Tab')

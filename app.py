@@ -138,6 +138,13 @@ def timer_enabled():
 class State:
     def __init__(self,offline=False):
         self.offline=offline; self.relays=[]; self.feed='idle'; self.error=''; self.action_error=''; self.busy=False; self.imported=None; self.ip=''; self.exit={}; self.exit_checked=0; self.exit_generation=0; self.ip_busy=False; self.vault=Vault(); self.watch_busy=False; self.background=False if offline else timer_enabled(); self.lock=threading.RLock(); self.stopped=threading.Event()
+        self.policy_path=CONFIG/'vpn-policy.json'
+        self.policy='modern'
+        if not offline:
+            try:
+                value=json.loads(self.policy_path.read_text(encoding='utf-8')).get('policy')
+                if value in ('modern','compatibility','automatic'): self.policy=value
+            except (OSError,ValueError,TypeError,AttributeError): pass
         self.update_cache=CONFIG/'required-update.json'
         self.update_offer=None if offline else updater.cached_offer(self.update_cache)
         self.update_checking=False; self.update_checked=0; self.update_busy=False; self.update_phase='available' if self.update_offer else 'idle'
@@ -155,7 +162,7 @@ class State:
         except (OSError,ValueError): return {'state':'idle','locked':False}
     def snapshot(self):
         with self.lock:
-            return dict(version=VERSION,platform=platform.system(),supported=LINUX or NATIVE,wireguard_supported=LINUX,native_preview=NATIVE,relays=[{k:v for k,v in x.items() if k!='raw'} for x in self.relays],feed=self.feed,error=self.error,action_error=self.action_error,busy=self.busy,vpn=self.vpn(),imported=bool(self.imported),ip=self.ip,exit=self.exit,update=self.update_snapshot(),watch=self.vault.snapshot(),watch_busy=self.watch_busy,background=self.background,offline=self.offline)
+            return dict(version=VERSION,platform=platform.system(),supported=LINUX or NATIVE,wireguard_supported=LINUX,native_preview=NATIVE,relays=[{k:v for k,v in x.items() if k!='raw'} for x in self.relays],feed=self.feed,error=self.error,action_error=self.action_error,busy=self.busy,vpn=self.vpn(),imported=bool(self.imported),ip=self.ip,exit=self.exit,update=self.update_snapshot(),policy=self.policy,watch=self.vault.snapshot(),watch_busy=self.watch_busy,background=self.background,offline=self.offline)
     def update_snapshot(self):
         offer=self.update_offer
         return dict(required=bool(offer),version=offer['tag'][1:] if offer else '',preview=offer['preview'] if offer else False,
@@ -188,7 +195,7 @@ class State:
     def perform_vpn_action(self,action,request=None):
         if NATIVE: native_client.invoke(action,request)
         else:
-            p=subprocess.run(['/usr/bin/pkexec',str(HELPER),action],input=json.dumps(request or {}),capture_output=True,text=True,timeout=280)
+            p=subprocess.run(['/usr/bin/pkexec',str(HELPER),action],input=json.dumps(request or {}),capture_output=True,text=True,timeout=420)
             if p.returncode: raise RuntimeError((p.stderr or 'Authorization cancelled or operation failed').strip()[-500:])
     def begin_update(self):
         with self.lock:
@@ -239,7 +246,7 @@ class State:
         threading.Thread(target=task,daemon=True).start()
     def import_profile(self,raw):
         if self.offline: raise RuntimeError('Profile import is disabled in offline preview')
-        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.3; use a VPN Gate relay.')
+        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.4; use a VPN Gate relay.')
         if self.vpn().get('locked') or self.busy: raise RuntimeError('Disconnect before importing a profile')
         raw=resolve_wireguard(raw); parse_wg(raw); self.imported=raw
     def invoke(self,action,request=None):
@@ -256,6 +263,14 @@ class State:
             except Exception as e: self.action_error=str(e)[:500]
             finally: self.busy=False
         threading.Thread(target=task,daemon=True).start()
+    def set_policy(self,policy):
+        if self.offline: raise RuntimeError('Offline preview cannot change preferences')
+        if policy not in ('modern','compatibility','automatic'): raise ValueError('Unknown encryption policy')
+        with self.lock:
+            if self.busy or self.update_busy or self.update_offer: raise RuntimeError('Wait for the current operation to finish')
+            # This changes the next connection only, never a running tunnel.
+            save_json(self.policy_path,{'policy':policy})
+            self.policy=policy
     def connect(self,data):
         if data.get('wireguard'):
             if not self.imported: raise ValueError('Import a WireGuard profile first')
@@ -263,7 +278,7 @@ class State:
         else:
             r=next((x for x in self.relays if x['ip']==data.get('ip')),None)
             if not r: raise ValueError('Select a relay first')
-            req=dict(kind='openvpn',raw=r['raw'],ip=r['ip'],country=r['country'],legacy=data.get('legacy') is True)
+            req=dict(kind='openvpn',raw=r['raw'],ip=r['ip'],country=r['country'],legacy=self.policy=='compatibility',automatic=self.policy=='automatic')
         self.invoke('connect',req)
     def watch(self,ids=None):
         with self.lock:
@@ -348,6 +363,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='api/update/start': s.begin_update()
             elif path=='api/refresh': s.refresh()
             elif path=='api/connect': s.connect(data)
+            elif path=='api/policy': s.set_policy(data.get('policy'))
             elif path=='api/disconnect': s.invoke('disconnect')
             elif path=='api/import': s.import_profile(data['profile'])
             elif path=='api/password/add':

@@ -67,6 +67,35 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): parse_exit_trace(b'ip=127.0.0.1\nloc=JP\n')
         self.assertTrue(windows_routes_match('FreeVPN',lambda a:'freevpn'))
         self.assertFalse(windows_routes_match('FreeVPN',lambda a:'Ethernet' if a==ROUTE_PROBES[-1] else 'FreeVPN'))
+    def test_explicit_automatic_policy(self):
+        raw=RAW.replace('auth-user-pass\n','')+'<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n'
+        modern=openvpn_attempts(raw,'8.8.8.8')
+        auto=openvpn_attempts(raw,'8.8.8.8',automatic=True)
+        self.assertEqual(len(auto),6)
+        self.assertEqual(auto[:4],modern)
+        self.assertTrue(all(not p['legacy'] and 'CBC' not in p['config'] for p in auto[:4]))
+        self.assertTrue(all(p['legacy'] and p['cipher']=='AES-128-CBC' for p in auto[4:]))
+        self.assertEqual({(p['ip'],p['port'],p['proto']) for p in auto},{('8.8.8.8',443,'tcp')})
+        self.assertTrue(all('remote-cert-tls server' in p['config'] and 'tls-version-min 1.2' in p['config'] for p in auto))
+        self.assertEqual(len(openvpn_attempts(raw.replace('AES-128-CBC','AES-128-GCM'),'8.8.8.8',automatic=True)),4)
+        self.assertTrue(all(not p['legacy'] for p in openvpn_attempts(raw.replace('AES-128-CBC','BF-CBC'),'8.8.8.8',automatic=True)))
+        with self.assertRaises(ValueError): openvpn_attempts(raw,'8.8.8.8',True,True)
+    def test_saved_encryption_policy(self):
+        import app
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(app,'CONFIG',Path(d)),patch.object(app.State,'check_updates'),patch.object(app.State,'refresh'),patch.object(app.State,'monitor'),patch.object(app,'timer_enabled',return_value=False),patch.object(app.updater,'cached_offer',return_value=None):
+                s=app.State(); self.assertEqual(s.policy,'modern')
+                s.set_policy('automatic')
+                restored=app.State(); self.assertEqual(restored.policy,'automatic')
+                restored.relays=[{'ip':'8.8.8.8','raw':RAW,'country':'Test'}]
+                with patch.object(restored,'invoke') as call:
+                    restored.connect({'ip':'8.8.8.8','legacy':True})
+                    self.assertTrue(call.call_args.args[1]['automatic'])
+                    self.assertFalse(call.call_args.args[1]['legacy'])
+                restored.set_policy('modern')
+                self.assertEqual(app.State().policy,'modern')
+                with self.assertRaises(ValueError): restored.set_policy('unknown')
     def test_openvpn_failure(self):
         self.assertEqual(openvpn_failure('AUTH: Received control message: AUTH_FAILED').code,'auth')
         self.assertEqual(openvpn_failure('AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)').code,'cipher')
@@ -97,7 +126,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): breach_count(digest,lambda *x:b'Not a valid response')
     def test_version(self):
         from core import VERSION
-        self.assertEqual(VERSION,'1.3')
+        self.assertEqual(VERSION,'1.4')
     def test_pf_rules(self):
         from native_helper import pf_rules
         p=parse_ovpn(RAW,'8.8.8.8'); s=pf_rules(p,'utun20')
@@ -137,7 +166,7 @@ class Tests(unittest.TestCase):
     def test_updater_download_checksum(self):
         import updater,io
         from unittest.mock import patch
-        data=b'installer fixture'; tag='v1.4'; name=updater.package_name(tag)
+        data=b'installer fixture'; tag='v1.5'; name=updater.package_name(tag)
         digest=hashlib.sha256(data).hexdigest()
         offer={'tag':tag,'name':name,'size':len(data),'digest':'sha256:'+digest,'preview':True}
         def fetch(url):
@@ -159,7 +188,7 @@ class Tests(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             app.CONFIG=Path(d); s=app.State(offline=True); s.offline=False
-            offer={'tag':'v1.4','name':updater.package_name('v1.4'),'size':20,'digest':'','preview':False}
+            offer={'tag':'v1.5','name':updater.package_name('v1.5'),'size':20,'digest':'','preview':False}
             s.update_offer=offer
             calls=[]; status={'state':'connected','locked':True}
             s.vpn=lambda:dict(status)
@@ -181,7 +210,7 @@ class Tests(unittest.TestCase):
         import app,updater
         with tempfile.TemporaryDirectory() as d:
             app.CONFIG=Path(d); s=app.State(offline=True)
-            s.update_offer={'tag':'v1.4','name':updater.package_name('v1.4'),'size':20,'preview':False}
+            s.update_offer={'tag':'v1.5','name':updater.package_name('v1.5'),'size':20,'preview':False}
             server=app.Server(s); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
             try:
                 headers={'X-FreeVPN':server.token,'Origin':server.origin,'Content-Type':'application/json'}

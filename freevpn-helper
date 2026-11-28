@@ -54,7 +54,7 @@ def stop_tunnel():
 def connect(req):
     if not isinstance(req,dict): raise ValueError('Invalid request')
     if has_guard() or Path('/sys/class/net/'+IFACE).exists(): raise RuntimeError('A protected session already exists. Disconnect explicitly first.')
-    if req.get('kind')=='openvpn': attempts=openvpn_attempts(req['raw'],req['ip'],req.get('legacy') is True); profile=attempts[0]
+    if req.get('kind')=='openvpn': attempts=openvpn_attempts(req['raw'],req['ip'],req.get('legacy') is True,req.get('automatic') is True); profile=attempts[0]
     elif req.get('kind')=='wireguard': profile=parse_wg(req['raw'])
     else: raise ValueError('Unknown protocol')
     country=str(req.get('country','Imported profile'))[:80]

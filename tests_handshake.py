@@ -4,7 +4,7 @@ This is not a VPN Gate or Windows firewall test. Run inside a private network na
 """
 import os,re,socket,subprocess,sys,tempfile,time
 from pathlib import Path
-from core import parse_ovpn,openvpn_failure
+from core import parse_ovpn,openvpn_failure,openvpn_attempts
 
 def command(*args):
     subprocess.run([str(a) for a in args],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -72,4 +72,34 @@ with tempfile.TemporaryDirectory(prefix='freevpn-handshake-') as d:
                 print('Real OpenVPN '+method+' '+mode+' handshake passed',flush=True)
             finally: stop(client)
         finally: stop(server)
+    # A CBC-only server must reject a strict Modern client, then accept the
+    # explicit Automatic plan's compatible attempt. Use the same endpoint.
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+    server_config='local 127.0.0.1\nport '+str(port)+'\nproto udp4\ndev fvtestserver\ndev-type tun\nserver 10.77.0.0 255.255.255.0\nca ca.crt\ncert server.crt\nkey server.key\ndh none\nkeepalive 5 20\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\ndata-ciphers-fallback AES-128-CBC\nauth SHA1\ndisable-dco\nallow-compression no\ntls-version-min 1.2\nverify-client-cert none\nscript-security 2\nauth-user-pass-verify '+str(root/'auth.sh')+' via-file\nverb 3\n'
+    (root/'server.conf').write_text(server_config)
+    slog=root/'server-automatic.log'
+    server=subprocess.Popen([str(engine),'--config','server.conf','--log',str(slog)])
+    try:
+        wait_log(server,slog,'Initialization Sequence Completed')
+        raw='client\nremote 8.8.8.8 '+str(port)+'\nproto udp\ncipher AES-128-CBC\nauth SHA1\nauth-user-pass\n'+inline('ca','ca.crt')
+        plan=openvpn_attempts(raw,'8.8.8.8',automatic=True)
+        assert len(plan)==3
+        for number,profile in enumerate(plan):
+            config=profile['config'].replace('remote 8.8.8.8 ','remote 127.0.0.1 ').replace('dev freevpn0','dev fvtestclient').replace('redirect-gateway def1\n','').replace('/run/freevpn/credentials',str(root/'credentials'))
+            (root/'client.conf').write_text(config)
+            clog=root/('client-automatic-'+str(number)+'.log')
+            client=subprocess.Popen([str(engine),'--config','client.conf','--log',str(clog)])
+            try:
+                if not profile['legacy']:
+                    log=wait_log(client,clog,'AUTH_FAILED')
+                    failure=openvpn_failure(log)
+                    assert failure and failure.code in ('cipher','auth'),log
+                    assert 'Initialization Sequence Completed' not in log,log
+                else:
+                    log=wait_log(client,clog,'Initialization Sequence Completed')
+                    assert re.search(r"Data Channel: cipher 'AES-128-CBC'",log),log
+                    print('Explicit Automatic fallback passed against CBC-only peer',flush=True)
+            finally: stop(client)
+    finally: stop(server)
 print('Isolated local OpenVPN integration tests passed.')
