@@ -3,7 +3,7 @@
 import ctypes, json, os, platform, re, secrets, shutil, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import contextmanager
-from core import parse_ovpn,openvpn_failure,RelayError
+from core import openvpn_attempts,openvpn_failure,RelayError,retry_relay_failure
 WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'; BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
 ANCHOR='com.apple/000-freevpn'; TAP='FreeVPN'; EXPECTED_FILTERS=14
 WINDOWS_MSI_SHA256='d050efadc6cabc4e304eb810dd7fedfc54b859d34730ab9cdcb22d61eb86ab7a'
@@ -339,7 +339,7 @@ def stop(s):
 def connect(req):
     if load(): raise RuntimeError('Existing session; disconnect or unlock first')
     if req.get('kind')!='openvpn': raise ValueError('WireGuard import is supported on Linux only in this preview')
-    profile=parse_ovpn(req['raw'],req['ip'],req.get('legacy') is True); exe=openvpn()
+    attempts=openvpn_attempts(req['raw'],req['ip'],req.get('legacy') is True); profile=attempts[0]; exe=openvpn()
     if WIN:
         if wfp_status(): raise RuntimeError('An existing FreeVPN WFP guard is installed; unlock first')
         iface=tap(exe)
@@ -357,30 +357,56 @@ def connect(req):
             if wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Incomplete WFP guard')
         else:
             guard=True; pf_lock(profile,s)
-        status('connecting',locked=True,country=s['country'],endpoint=s['endpoint'],preview=True)
-        conf=profile['config'].replace('dev freevpn0','dev tun' if WIN else 'dev '+iface).replace('auth-user-pass /run/freevpn/credentials','auth-user-pass "'+str(PRIVATE/'credentials').replace('\\','/')+'"')
-        if WIN: conf+='windows-driver tap-windows6\ndev-node FreeVPN\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 1.0.0.1\nblock-outside-dns\n'
-        write(PRIVATE/'profile.ovpn',conf); write(PRIVATE/'credentials','vpn\nvpn\n'); write(PRIVATE/'management',s['mgmt_secret']+'\n'); write(PRIVATE/'log',''); (PRIVATE/'pid').unlink(missing_ok=True)
-        args=[exe,'--config',str(PRIVATE/'profile.ovpn'),'--log',str(PRIVATE/'log'),'--writepid',str(PRIVATE/'pid'),'--management','127.0.0.1',str(port),str(PRIVATE/'management')]
-        if WIN:
-            with child_environment() as env:
-                proc=subprocess.Popen(args,creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,env=env)
-            s['pid']=proc.pid; save(s)
-        else:
-            cmd(args+['--daemon'],20)
-            for i in range(20):
-                if (PRIVATE/'pid').is_file(): break
-                time.sleep(.1)
-            s['pid']=int((PRIVATE/'pid').read_text()); save(s)
-        end=time.monotonic()+60
-        while time.monotonic()<end:
-            log=(PRIVATE/'log').read_text(errors='replace')[-10000:]
-            if 'Initialization Sequence Completed' in log: break
-            failure=openvpn_failure(log)
-            if failure: raise failure
-            if not pid_alive(s): raise RelayError('exited','The VPN engine stopped before the tunnel was established. Unlock and try another relay. Diagnostic log is in the protected FreeVPN state directory.')
-            time.sleep(.5)
-        else: raise RelayError('timeout','The relay did not finish connecting. Unlock and try another location.')
+        for number,profile in enumerate(attempts,1):
+            status('connecting',locked=True,country=s['country'],endpoint=s['endpoint'],preview=True,attempt=number,attempts=len(attempts),cipher=profile['cipher'],auth_method=profile['auth_method'])
+            conf=profile['config'].replace('dev freevpn0','dev tun' if WIN else 'dev '+iface).replace('auth-user-pass /run/freevpn/credentials','auth-user-pass "'+str(PRIVATE/'credentials').replace('\\','/')+'"')
+            if WIN: conf+='windows-driver tap-windows6\ndev-node FreeVPN\ndhcp-option DNS 1.1.1.1\ndhcp-option DNS 1.0.0.1\nblock-outside-dns\n'
+            write(PRIVATE/'profile.ovpn',conf); write(PRIVATE/'credentials','vpn\nvpn\n'); write(PRIVATE/'management',s['mgmt_secret']+'\n'); write(PRIVATE/'log',''); (PRIVATE/'pid').unlink(missing_ok=True)
+            args=[exe,'--config',str(PRIVATE/'profile.ovpn'),'--log',str(PRIVATE/'log'),'--writepid',str(PRIVATE/'pid'),'--management','127.0.0.1',str(port),str(PRIVATE/'management')]
+            proc=None
+            try:
+                if WIN:
+                    with child_environment() as env:
+                        proc=subprocess.Popen(args,creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,env=env)
+                    s['pid']=proc.pid; save(s)
+                else:
+                    cmd(args+['--daemon'],20)
+                    for i in range(20):
+                        if (PRIVATE/'pid').is_file(): break
+                        time.sleep(.1)
+                    s['pid']=int((PRIVATE/'pid').read_text()); save(s)
+                deadline=time.monotonic()+40
+                while time.monotonic()<deadline:
+                    log=(PRIVATE/'log').read_text(errors='replace')[-10000:]
+                    if 'Initialization Sequence Completed' in log: break
+                    failure=openvpn_failure(log)
+                    if failure: raise failure
+                    if not pid_alive(s):
+                        # Read once more after process exit, so a final AUTH_FAILED
+                        # line cannot be missed by a racing log read.
+                        failure=openvpn_failure((PRIVATE/'log').read_text(errors='replace')[-10000:])
+                        if failure: raise failure
+                        raise RelayError('exited','The VPN engine stopped before the tunnel was established. Unlock and try another relay.')
+                    time.sleep(.35)
+                else: raise RelayError('timeout','The relay did not finish connecting. Unlock and try another location.')
+                break
+            except RelayError as error:
+                if not retry_relay_failure(error) or number==len(attempts): raise
+                # Never change endpoint or remove the kill switch between attempts.
+                # Wait for the failed process to terminate; if it will not, abort
+                # rather than running a second VPN on the same adapter.
+                if proc is not None:
+                    try: proc.wait(timeout=6)
+                    except subprocess.TimeoutExpired: stop(s)
+                else:
+                    deadline=time.monotonic()+6
+                    while pid_alive(s) and time.monotonic()<deadline: time.sleep(.2)
+                    if pid_alive(s): stop(s)
+                if pid_alive(s): raise RuntimeError('Previous VPN attempt is still running; guard remains locked')
+                if WIN and wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('WFP guard changed during retry')
+                if MAC and 'block drop quick all' not in cmd(['/sbin/pfctl','-a',ANCHOR,'-sr']).stdout: raise RuntimeError('PF guard changed during retry')
+                s.pop('pid',None); save(s); (PRIVATE/'pid').unlink(missing_ok=True)
+                time.sleep(.5)
         if MAC:
             route=cmd(['/sbin/route','-n','get','1.1.1.1']).stdout
             if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found')
@@ -388,7 +414,7 @@ def connect(req):
         else:
             if windows_route_alias().casefold()!=iface.casefold() or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
         m=re.findall(r"Data Channel: cipher '([^']+)'",log)
-        status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,legacy=profile['legacy'],cipher=m[-1] if m else '',preview=True)
+        status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,legacy=profile['legacy'],cipher=m[-1] if m else profile['cipher'],auth_method=profile['auth_method'],preview=True)
     except Exception as e:
         try: stop(s)
         except Exception: pass
@@ -399,7 +425,7 @@ def connect(req):
         if not guard:
             for p in PRIVATE.iterdir():
                 if p.is_file(): p.unlink()
-        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],failure=getattr(e,'code',''),country=s['country'],endpoint=s['endpoint'],legacy=profile['legacy'],preview=True); raise
+        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],failure=getattr(e,'code',''),country=s['country'],endpoint=s['endpoint'],legacy=profile['legacy'],attempt=number if 'number' in locals() else 0,attempts=len(attempts),preview=True); raise
 
 def disconnect():
     s=load(); status('disconnecting',locked=True,preview=True)

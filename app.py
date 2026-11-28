@@ -161,7 +161,7 @@ class State:
         threading.Thread(target=task,daemon=True).start()
     def import_profile(self,raw):
         if self.offline: raise RuntimeError('Profile import is disabled in offline preview')
-        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.1.1; use a VPN Gate relay.')
+        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.1.2; use a VPN Gate relay.')
         if self.vpn().get('locked') or self.busy: raise RuntimeError('Disconnect before importing a profile')
         raw=resolve_wireguard(raw); parse_wg(raw); self.imported=raw
     def invoke(self,action,request=None):
@@ -174,7 +174,7 @@ class State:
             try:
                 if NATIVE: native_client.invoke(action,request)
                 else:
-                    p=subprocess.run(['/usr/bin/pkexec',str(HELPER),action],input=json.dumps(request or {}),capture_output=True,text=True,timeout=200)
+                    p=subprocess.run(['/usr/bin/pkexec',str(HELPER),action],input=json.dumps(request or {}),capture_output=True,text=True,timeout=280)
                     if p.returncode: raise RuntimeError((p.stderr or 'Authorization cancelled or operation failed').strip()[-500:])
             except Exception as e: self.action_error=str(e)[:500]
             finally: self.busy=False

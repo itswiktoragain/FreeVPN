@@ -1,4 +1,4 @@
-name: Build and publish FreeVPN 1.1.1
+name: Build and publish FreeVPN 1.1.2
 on:
   push:
     branches: [main]
@@ -25,10 +25,10 @@ jobs:
           bash packaging/stage-linux-engine.sh
       - name: Build and verify DEB
         run: |
-          bash build-deb.sh "$PWD/release/freevpn_1.1.1_amd64.deb"
-          dpkg-deb --info release/freevpn_1.1.1_amd64.deb
-          ! dpkg-deb -f release/freevpn_1.1.1_amd64.deb Depends | grep -Eq '(^|[ ,])openvpn([ ,(]|$)'
-          dpkg-deb -x release/freevpn_1.1.1_amd64.deb extracted-deb
+          bash build-deb.sh "$PWD/release/freevpn_1.1.2_amd64.deb"
+          dpkg-deb --info release/freevpn_1.1.2_amd64.deb
+          ! dpkg-deb -f release/freevpn_1.1.2_amd64.deb Depends | grep -Eq '(^|[ ,])openvpn([ ,(]|$)'
+          dpkg-deb -x release/freevpn_1.1.2_amd64.deb extracted-deb
           extracted-deb/usr/lib/freevpn/engine/openvpn --version
       - uses: actions/upload-artifact@v4
         with:
@@ -114,7 +114,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path portable | Out-Null
           Copy-Item dist/FreeVPN.exe,README.md portable/
           Copy-Item -Recurse dist/FreeVPN-helper portable/helper
-          Compress-Archive -Path portable/* -DestinationPath release/FreeVPN-1.1.1-Windows-x64-portable.zip -Force
+          Compress-Archive -Path portable/* -DestinationPath release/FreeVPN-1.1.2-Windows-x64-portable.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: FreeVPN-Windows-x64
@@ -157,8 +157,8 @@ jobs:
           mkdir -p release dmg-stage
           ditto dist/FreeVPN.app dmg-stage/FreeVPN.app
           ln -s /Applications dmg-stage/Applications
-          hdiutil create -volname FreeVPN -srcfolder dmg-stage -ov -format UDZO "release/FreeVPN-1.1.1-macOS-${{ matrix.arch }}.dmg"
-          ditto -c -k --sequesterRsrc --keepParent dist/FreeVPN.app "release/FreeVPN-1.1.1-macOS-${{ matrix.arch }}.zip"
+          hdiutil create -volname FreeVPN -srcfolder dmg-stage -ov -format UDZO "release/FreeVPN-1.1.2-macOS-${{ matrix.arch }}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent dist/FreeVPN.app "release/FreeVPN-1.1.2-macOS-${{ matrix.arch }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: FreeVPN-macOS-${{ matrix.arch }}
@@ -179,7 +179,7 @@ jobs:
           merge-multiple: true
       - name: Prepare release source and checksums
         run: |
-          git archive --format=zip --prefix=FreeVPN-1.1.1/ HEAD -o release/FreeVPN-1.1.1-source.zip
+          git archive --format=zip --prefix=FreeVPN-1.1.2/ HEAD -o release/FreeVPN-1.1.2-source.zip
           (cd release && sha256sum * > SHA256SUMS.txt)
           ls -lh release
       - name: Publish stable version identifier as preview
@@ -188,11 +188,11 @@ jobs:
         run: |
           cp RELEASE_NOTES.md release-notes.txt
           printf '\nBuild commit: %s\n' "$GITHUB_SHA" >> release-notes.txt
-          if gh release view v1.1.1 >/dev/null 2>&1; then
+          if gh release view v1.1.2 >/dev/null 2>&1; then
             git fetch --tags
-            test "$(git rev-list -n 1 v1.1.1)" = "$GITHUB_SHA" || { echo 'v1.1.1 already points to a different commit; refusing to overwrite the release.'; exit 1; }
-            gh release upload v1.1.1 release/* --clobber
-            gh release edit v1.1.1 --title 'FreeVPN 1.1.1' --notes-file release-notes.txt --prerelease
+            test "$(git rev-list -n 1 v1.1.2)" = "$GITHUB_SHA" || { echo 'v1.1.2 already points to a different commit; refusing to overwrite the release.'; exit 1; }
+            gh release upload v1.1.2 release/* --clobber
+            gh release edit v1.1.2 --title 'FreeVPN 1.1.2' --notes-file release-notes.txt --prerelease
           else
-            gh release create v1.1.1 release/* --target "$GITHUB_SHA" --title 'FreeVPN 1.1.1' --notes-file release-notes.txt --prerelease
+            gh release create v1.1.2 release/* --target "$GITHUB_SHA" --title 'FreeVPN 1.1.2' --notes-file release-notes.txt --prerelease
           fi
