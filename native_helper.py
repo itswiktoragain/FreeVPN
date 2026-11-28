@@ -2,9 +2,11 @@
 """Elevated native OpenVPN controller. Never execute directives from remote profiles."""
 import ctypes, json, os, platform, re, secrets, shutil, socket, subprocess, sys, tempfile, time
 from pathlib import Path
+from contextlib import contextmanager
 from core import parse_ovpn
 WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'; BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
 ANCHOR='com.apple/000-freevpn'; TAP='FreeVPN'; EXPECTED_FILTERS=14
+WINDOWS_MSI_SHA256='d050efadc6cabc4e304eb810dd7fedfc54b859d34730ab9cdcb22d61eb86ab7a'
 
 def home():
     if WIN:
@@ -14,10 +16,121 @@ def home():
     return Path('/var/run/freevpn-desktop')
 ROOT=home(); PRIVATE=ROOT/'private'; STATUS=ROOT/'status.json'; SESSION=PRIVATE/'session.json'
 
+def clean_child_env(source, bundle=None):
+    """Do not propagate the frozen app's DLL/module paths into Windows system programs."""
+    env=dict(source)
+    for k in list(env):
+        if k.upper() in ('PSMODULEPATH','PYTHONHOME','PYTHONPATH'):
+            env.pop(k)
+        elif bundle and k.upper()=='PATH':
+            root=os.path.normcase(os.path.abspath(bundle))
+            paths=[]
+            for item in env[k].split(os.pathsep):
+                p=os.path.normcase(os.path.abspath(item))
+                if p!=root and not p.startswith(root+os.sep): paths.append(item)
+            env[k]=os.pathsep.join(paths)
+    return env
+
+@contextmanager
+def child_environment():
+    # PyInstaller sets SetDllDirectoryW for its bundled Python DLLs. Windows
+    # children can inherit that search directory; restore the OS default while
+    # creating a child, then restore Python's own search directory.
+    bundle=getattr(sys,'_MEIPASS',None) if WIN else None
+    if not WIN:
+        yield None; return
+    k=ctypes.WinDLL('kernel32.dll',use_last_error=True,winmode=0x800)
+    k.SetDllDirectoryW.argtypes=[ctypes.c_wchar_p]; k.SetDllDirectoryW.restype=ctypes.c_int
+    if bundle and not k.SetDllDirectoryW(None): raise ctypes.WinError(ctypes.get_last_error())
+    try: yield clean_child_env(os.environ,bundle)
+    finally:
+        if bundle and not k.SetDllDirectoryW(str(bundle)): raise ctypes.WinError(ctypes.get_last_error())
+
 def cmd(args,timeout=25,check=True,input=None):
-    r=subprocess.run([str(x) for x in args],input=input,text=True,capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
+    with child_environment() as env:
+        r=subprocess.run([str(x) for x in args],input=input,text=True,errors='replace',capture_output=True,timeout=timeout,env=env,creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
     if check and r.returncode: raise RuntimeError((r.stderr or r.stdout or ('Command failed ('+str(r.returncode)+'): '+str(args[0]))).strip()[-500:])
     return r
+
+def verify_engine_signature(path):
+    """Authenticode verification via WinVerifyTrust, without any PowerShell modules."""
+    from ctypes import wintypes as w
+    class GUID(ctypes.Structure):
+        _fields_=[('Data1',w.DWORD),('Data2',w.WORD),('Data3',w.WORD),('Data4',ctypes.c_ubyte*8)]
+    class FileInfo(ctypes.Structure):
+        _fields_=[('cbStruct',w.DWORD),('pcwszFilePath',w.LPCWSTR),('hFile',w.HANDLE),('pgKnownSubject',ctypes.POINTER(GUID))]
+    class TrustData(ctypes.Structure):
+        _fields_=[('cbStruct',w.DWORD),('pPolicyCallbackData',ctypes.c_void_p),('pSIPClientData',ctypes.c_void_p),
+                  ('dwUIChoice',w.DWORD),('fdwRevocationChecks',w.DWORD),('dwUnionChoice',w.DWORD),
+                  ('pFile',ctypes.POINTER(FileInfo)),('dwStateAction',w.DWORD),('hWVTStateData',w.HANDLE),
+                  ('pwszURLReference',w.LPWSTR),('dwProvFlags',w.DWORD),('dwUIContext',w.DWORD),
+                  ('pSignatureSettings',ctypes.c_void_p)]
+    action=GUID(0x00AAC56B,0xCD44,0x11D0,(ctypes.c_ubyte*8)(0x8C,0xC2,0x00,0xC0,0x4F,0xC2,0x95,0xEE))
+    info=FileInfo(); info.cbStruct=ctypes.sizeof(info); info.pcwszFilePath=str(Path(path).resolve())
+    data=TrustData(); data.cbStruct=ctypes.sizeof(data); data.dwUIChoice=2; data.dwUnionChoice=1
+    data.pFile=ctypes.pointer(info); data.dwStateAction=1
+    # Generic Authenticode trust policy, no user dialogs. The exact publisher-
+    # verified MSI is independently pinned by SHA-256, not accepted on trust alone.
+    trust=ctypes.WinDLL('wintrust.dll',use_last_error=True,winmode=0x800)
+    verify=trust.WinVerifyTrust; verify.argtypes=[w.HWND,ctypes.POINTER(GUID),ctypes.POINTER(TrustData)]; verify.restype=w.LONG
+    try:
+        result=verify(w.HWND(-1),ctypes.byref(action),ctypes.byref(data))
+        if result!=0: raise RuntimeError('OpenVPN MSI Authenticode verification failed (0x%08X)'%(result&0xffffffff))
+    finally:
+        data.dwStateAction=2
+        verify(w.HWND(-1),ctypes.byref(action),ctypes.byref(data))
+
+def tap_alias(listing):
+    matches=[]
+    for line in listing.splitlines():
+        fields=line.split('\t')
+        if len(fields)!=3: continue
+        _,name,hwid=fields
+        if name.casefold()!=TAP.casefold(): continue
+        if hwid.strip().casefold() not in ('tap0901',r'root\tap0901'):
+            raise RuntimeError('FreeVPN adapter is not a TAP-Windows6 adapter')
+        matches.append(name)
+    if len(matches)>1: raise RuntimeError('Multiple FreeVPN adapters found')
+    return matches[0] if matches else None
+
+def windows_route_alias():
+    from ctypes import wintypes as w
+    api=ctypes.WinDLL('iphlpapi.dll',use_last_error=True,winmode=0x800)
+    index=w.DWORD(); luid=ctypes.c_ulonglong(); alias=ctypes.create_unicode_buffer(257)
+    api.GetBestInterface.argtypes=[w.DWORD,ctypes.POINTER(w.DWORD)]; api.GetBestInterface.restype=w.DWORD
+    api.ConvertInterfaceIndexToLuid.argtypes=[w.DWORD,ctypes.POINTER(ctypes.c_ulonglong)]; api.ConvertInterfaceIndexToLuid.restype=w.DWORD
+    api.ConvertInterfaceLuidToAlias.argtypes=[ctypes.POINTER(ctypes.c_ulonglong),w.LPWSTR,ctypes.c_size_t]; api.ConvertInterfaceLuidToAlias.restype=w.DWORD
+    for result in (api.GetBestInterface(0x01010101,ctypes.byref(index)),):
+        if result: raise RuntimeError('GetBestInterface failed: '+str(result))
+    result=api.ConvertInterfaceIndexToLuid(index,ctypes.byref(luid))
+    if result: raise RuntimeError('ConvertInterfaceIndexToLuid failed: '+str(result))
+    result=api.ConvertInterfaceLuidToAlias(ctypes.byref(luid),alias,len(alias))
+    if result: raise RuntimeError('ConvertInterfaceLuidToAlias failed: '+str(result))
+    return alias.value
+
+def windows_process_matches(pid,expected):
+    from ctypes import wintypes as w
+    k=ctypes.WinDLL('kernel32.dll',use_last_error=True,winmode=0x800)
+    k.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD]; k.OpenProcess.restype=w.HANDLE
+    k.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD]; k.WaitForSingleObject.restype=w.DWORD
+    k.QueryFullProcessImageNameW.argtypes=[w.HANDLE,w.DWORD,w.LPWSTR,ctypes.POINTER(w.DWORD)]; k.QueryFullProcessImageNameW.restype=w.BOOL
+    k.CloseHandle.argtypes=[w.HANDLE]; k.CloseHandle.restype=w.BOOL
+    handle=k.OpenProcess(0x101000,False,pid) # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        code=ctypes.get_last_error()
+        if code==87: return False
+        raise ctypes.WinError(code)
+    try:
+        wait=k.WaitForSingleObject(handle,0)
+        if wait==0: return False
+        if wait!=258: raise RuntimeError('Could not inspect VPN process state')
+        buf=ctypes.create_unicode_buffer(32768); size=w.DWORD(len(buf))
+        if not k.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)):
+            code=ctypes.get_last_error()
+            if k.WaitForSingleObject(handle,0)==0: return False
+            raise ctypes.WinError(code)
+        return os.path.normcase(os.path.normpath(buf.value))==os.path.normcase(os.path.normpath(expected))
+    finally: k.CloseHandle(handle)
 
 def safe_dir():
     if WIN:
@@ -86,10 +199,11 @@ def provision_windows():
     info=json.loads(metadata.read_text(encoding='utf-8')); digest=hashlib.sha256()
     with msi.open('rb') as f:
         for chunk in iter(lambda:f.read(1024*1024),b''): digest.update(chunk)
-    if not secrets.compare_digest(digest.hexdigest().lower(),str(info.get('sha256','')).lower()): raise RuntimeError('Bundled OpenVPN installer checksum mismatch.')
-    ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
-    script="$s=Get-AuthenticodeSignature -LiteralPath '"+str(msi).replace("'","''")+"'; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'OpenVPN') { exit 1 }"
-    cmd([ps,'-NoProfile','-NonInteractive','-Command',script],60)
+    actual=digest.hexdigest().lower()
+    if not secrets.compare_digest(actual,WINDOWS_MSI_SHA256) or not secrets.compare_digest(actual,str(info.get('sha256','')).lower()):
+        raise RuntimeError('Bundled OpenVPN installer checksum mismatch.')
+    verify_engine_signature(msi)
+    print('Bundled MSI checksum and native Authenticode trust verified.',flush=True)
     installer=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'msiexec.exe'
     install_log=PRIVATE/'engine-install.log'
     result=cmd([installer,'/i',msi,'ADDLOCAL=ALL','/qn','/norestart','/L*v',install_log],timeout=300,check=False)
@@ -115,16 +229,18 @@ def guard_bin():
 
 def wfp_status(): return int(cmd([guard_bin(),'status']).stdout.strip())
 def tap(exe):
-    ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
-    code="Get-NetAdapter -Name 'FreeVPN' -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceDescription"
-    def description(): return cmd([ps,'-NoProfile','-NonInteractive','-Command',code]).stdout.strip()
-    name=description()
+    tool=Path(exe).with_name('tapctl.exe')
+    if not tool.is_file(): raise RuntimeError('The bundled TAP-Windows6 management utility is missing.')
+    def find(): return tap_alias(cmd([tool,'list'],30).stdout)
+    name=find()
     if not name:
-        tool=Path(exe).with_name('tapctl.exe')
-        if not tool.is_file(): raise RuntimeError('The bundled TAP-Windows6 driver is not available; FreeVPN will try to provision it.')
-        cmd([tool,'create','--name',TAP,'--hwid','tap0901'],60); name=description()
-    if not re.search(r'TAP-Windows',name,re.I): raise RuntimeError('FreeVPN adapter is not a dedicated TAP-Windows adapter')
-    return TAP
+        cmd([tool,'create','--name',TAP,'--hwid','tap0901'],60)
+        for _ in range(20):
+            name=find()
+            if name: break
+            time.sleep(.5)
+    if not name: raise RuntimeError('The dedicated FreeVPN TAP-Windows6 adapter was not found.')
+    return name
 
 def pf_rules(profile,iface=None):
     ip=profile['ip']; port=profile['port']; proto=profile['proto']
@@ -202,10 +318,7 @@ def management(s,action):
 def pid_alive(s):
     pid=s.get('pid')
     if not isinstance(pid,int) or pid<1:return False
-    if WIN:
-        ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
-        r=cmd([ps,'-NoProfile','-NonInteractive','-Command',f'(Get-CimInstance Win32_Process -ErrorAction Stop -Filter "ProcessId={pid}").ExecutablePath'])
-        return r.stdout.strip().lower()==s.get('exe','').lower()
+    if WIN: return windows_process_matches(pid,s.get('exe',''))
     r=cmd(['/bin/ps','-p',str(pid),'-o','comm='],check=False)
     return r.returncode==0 and Path(r.stdout.strip()).name=='openvpn'
 
@@ -250,7 +363,9 @@ def connect(req):
         write(PRIVATE/'profile.ovpn',conf); write(PRIVATE/'credentials','vpn\nvpn\n'); write(PRIVATE/'management',s['mgmt_secret']+'\n'); write(PRIVATE/'log',''); (PRIVATE/'pid').unlink(missing_ok=True)
         args=[exe,'--config',str(PRIVATE/'profile.ovpn'),'--log',str(PRIVATE/'log'),'--writepid',str(PRIVATE/'pid'),'--management','127.0.0.1',str(port),str(PRIVATE/'management')]
         if WIN:
-            proc=subprocess.Popen(args,creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL); s['pid']=proc.pid; save(s)
+            with child_environment() as env:
+                proc=subprocess.Popen(args,creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,env=env)
+            s['pid']=proc.pid; save(s)
         else:
             cmd(args+['--daemon'],20)
             for i in range(20):
@@ -269,9 +384,7 @@ def connect(req):
             if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found')
             pf_set(profile,iface); dns_mac(s)
         else:
-            ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
-            route=cmd([ps,'-NoProfile','-NonInteractive','-Command',"(Find-NetRoute -RemoteIPAddress 1.1.1.1 | Where-Object InterfaceAlias | Select-Object -ExpandProperty InterfaceAlias -Unique)"]).stdout.splitlines()
-            if iface not in [x.strip() for x in route] or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
+            if windows_route_alias().casefold()!=iface.casefold() or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
         status('connected',locked=True,country=s['country'],endpoint=s['endpoint'],kind='openvpn',iface=iface,preview=True)
     except Exception as e:
         try: stop(s)

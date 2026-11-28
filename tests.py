@@ -37,6 +37,15 @@ class Tests(unittest.TestCase):
         self.assertTrue(s.endswith('block drop quick all\n'))
         self.assertNotIn('utun20',pf_rules(p))
         with self.assertRaises(ValueError): pf_rules(p,'utun20; pass all')
+    def test_native_tap_listing(self):
+        from native_helper import tap_alias,clean_child_env
+        self.assertEqual(tap_alias('{1234}\tFreeVPN\troot\\tap0901\n'),'FreeVPN')
+        self.assertEqual(tap_alias('{1234}\tFreeVPN\ttap0901\n'),'FreeVPN')
+        self.assertIsNone(tap_alias('{1234}\tOther\tovpn-dco\n'))
+        with self.assertRaises(RuntimeError): tap_alias('{1234}\tFreeVPN\tovpn-dco\n')
+        with self.assertRaises(RuntimeError): tap_alias('{1234}\tFreeVPN\ttap0901\n{5678}\tFreeVPN\ttap0901\n')
+        env=clean_child_env({'PSModulePath':'incompatible','PYTHONHOME':'bundle','PATH':'system','KEEP':'1'})
+        self.assertNotIn('PSModulePath',env); self.assertNotIn('PYTHONHOME',env); self.assertEqual(env['KEEP'],'1')
     def test_http(self):
         import app
         with tempfile.TemporaryDirectory() as d:

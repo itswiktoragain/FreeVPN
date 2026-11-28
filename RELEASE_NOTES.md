@@ -1,6 +1,6 @@
 # FreeVPN 1.1
 
-The bundled-engine update, by Wiktor Laskowski. No separate OpenVPN installation is required on supported operating systems. Windows packaging uses the exact official OpenVPN 2.7.9 source release, with its published SHA-256 digest, and tests signed driver provisioning in CI. The redesigned local HTML interface uses the same accent (#1d6982) and separate networking engine on Linux, Windows and macOS.
+The bundled-engine update, by Wiktor Laskowski. No separate OpenVPN installation is required on supported operating systems. Windows packaging uses the exact official OpenVPN 2.7.9 source release, with its published SHA-256 digest, and tests signed driver provisioning in CI. The elevated Windows helper now uses native Authenticode trust verification, TAP adapter enumeration, process inspection and route lookup instead of depending on PowerShell modules. Frozen-app DLL search paths are isolated from external programs. The redesigned local HTML interface uses the same accent (#1d6982) and separate networking engine on Linux, Windows and macOS.
 
 ## Downloads
 - Windows x64: Setup EXE (recommended), or portable ZIP. The official signed OpenVPN Community engine/TAP-Windows6 MSI is bundled and automatically installed by Setup or on first connection. WebView2 Runtime is still needed if absent. The native WFP firewall is experimental.
