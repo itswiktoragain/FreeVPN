@@ -4,7 +4,7 @@ from pathlib import Path
 from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure,openvpn_attempts,retry_relay_failure,check_exit,parse_exit_trace,windows_routes_match,ROUTE_PROBES
 RAW='client\nremote vpn.example 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\nup /tmp/bad\nplugin /tmp/bad.so\n'
 KEY=base64.b64encode(b'a'*32).decode()
-WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
+WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
 class Tests(unittest.TestCase):
     def test_strict(self):
         p=parse_ovpn(RAW,'8.8.8.8'); s=p['config']; self.assertIn('data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM',s); self.assertNotIn('CBC',s); self.assertNotIn('/tmp/bad',s); self.assertIn('tls-version-min 1.2',s); self.assertIn('remote-cert-tls server',s); self.assertIn('allow-compression no',s)
@@ -148,6 +148,29 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(ValueError): updater.download_update(offer,opener=corrupt)
             self.assertFalse(location.exists())
         with self.assertRaises(ValueError): updater.expected_hash((digest+'  '+name+'\n') .encode()*2,name)
+    def test_updater_disconnect_and_install_flow(self):
+        import app,updater,time
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            app.CONFIG=Path(d); s=app.State(offline=True); s.offline=False
+            offer={'tag':'v1.3','name':updater.package_name('v1.3'),'size':20,'digest':'','preview':False}
+            s.update_offer=offer
+            calls=[]; status={'state':'connected','locked':True}
+            s.vpn=lambda:dict(status)
+            def disconnect(action,request=None):
+                calls.append(action); status.update(state='idle',locked=False)
+            s.perform_vpn_action=disconnect
+            path=Path(d)/offer['name']
+            def download(offer,progress):
+                calls.append('download'); progress(20,20); return path
+            def install(p):
+                self.assertEqual(p,path); calls.append('install')
+            with patch.object(updater,'latest_release',return_value=offer),patch.object(updater,'download_update',side_effect=download),patch.object(updater,'launch_installer',side_effect=install):
+                self.assertEqual(calls,[]) # Merely discovering the release does not unlock.
+                s.begin_update()
+                self.assertTrue(s.shutdown_requested.wait(5))
+                self.assertEqual(calls,['disconnect','download','install'])
+            self.assertEqual(s.update_phase,'opened')
     def test_mandatory_update_api_gate(self):
         import app,updater
         with tempfile.TemporaryDirectory() as d:

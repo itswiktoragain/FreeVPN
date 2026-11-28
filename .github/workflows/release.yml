@@ -17,6 +17,13 @@ jobs:
         with:
           python-version: '3.12'
       - run: python tests.py && python app.py --smoke-test
+      - name: Test full-window mandatory update UI
+        run: |
+          python -m pip install playwright
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null; then
+            python -m playwright install --with-deps chromium
+          fi
+          python tests_update_ui.py
       - name: Stage private Linux engine
         run: |
           sudo sed -i -E 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
