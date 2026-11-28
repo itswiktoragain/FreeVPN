@@ -5,7 +5,6 @@ import yaml
 
 DEST=Path(sys.argv[1]); RELEASE=Path(sys.argv[2])
 DEST.mkdir(parents=True,exist_ok=True); RELEASE.mkdir(parents=True,exist_ok=True)
-API='https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/o/OpenVPNTechnologies/OpenVPN'
 RAW='https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/o/OpenVPNTechnologies/OpenVPN'
 class SecureRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
@@ -18,7 +17,7 @@ def version_key(v):
     m=re.fullmatch(r'2\.(\d+)\.(\d+)(?:-I(\d+))?',v,re.I)
     return tuple(map(int,(m.group(1),m.group(2),m.group(3) or '0'))) if m and int(m.group(1))>=6 else None
 def download(url,p,expected=None,official=True):
-    allowed={'swupdate.openvpn.org','build.openvpn.net','openvpn.net','www.openvpn.net'}
+    allowed={'swupdate.openvpn.org','swupdate.openvpn.net','build.openvpn.net','openvpn.net','www.openvpn.net','github.com'}
     if official and (urllib.parse.urlsplit(url).scheme!='https' or urllib.parse.urlsplit(url).hostname not in allowed): raise RuntimeError('Unapproved engine download: '+url)
     with request(url) as r:
         if urllib.parse.urlsplit(r.geturl()).scheme!='https': raise RuntimeError('Refusing non-HTTPS engine download')
@@ -29,10 +28,7 @@ def download(url,p,expected=None,official=True):
     h=hashlib.sha256(p.read_bytes()).hexdigest()
     if expected and h.lower()!=expected.lower(): p.unlink(); raise RuntimeError('Installer SHA-256 mismatch')
     return h
-with request(API) as r: versions=json.load(r)
-candidates=sorted((x['name'] for x in versions if x.get('type')=='dir' and version_key(x['name'])),key=version_key,reverse=True)
-if not candidates: raise RuntimeError('No supported stable OpenVPN release in winget manifests')
-version=candidates[0]
+version='2.7.9-I002' # Known installer paired with the verified v2.7.9 source release.
 manifest_url=RAW+'/'+version+'/OpenVPNTechnologies.OpenVPN.installer.yaml'
 with request(manifest_url) as r: manifest=yaml.safe_load(r.read())
 entry=next(x for x in manifest['Installers'] if x['Architecture']=='x64' and x['InstallerUrl'].lower().endswith('.msi'))
@@ -41,11 +37,11 @@ if not re.fullmatch(r'[0-9a-fA-F]{64}',expected): raise ValueError('Missing trus
 digest=download(url,DEST/'OpenVPN.msi',expected)
 base='2.'+str(version_key(version)[0])+'.'+str(version_key(version)[1])
 source=RELEASE/'FreeVPN-OpenVPN-Windows-source.tar.gz'
-for host in ('https://build.openvpn.net/downloads/releases/','https://swupdate.openvpn.org/community/releases/'):
-    source_url=host+'openvpn-'+base+'.tar.gz'
-    try: source_digest=download(source_url,source); break
-    except Exception as e: print('Source mirror failed:',e); source.unlink(missing_ok=True)
-else: raise RuntimeError('Corresponding OpenVPN source archive unavailable')
+# Official upstream release asset, not a guessed mirror URL.
+source_url='https://github.com/OpenVPN/openvpn/releases/download/v2.7.9/openvpn-2.7.9.tar.gz'
+source_expected='c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1'
+if base!='2.7.9': raise RuntimeError('Source version does not match the pinned installer')
+source_digest=download(source_url,source,source_expected)
 info={'version':version,'sha256':digest,'url':url,'winget_manifest':manifest_url,'source_url':source_url,'source_sha256':source_digest,'upstream':'https://github.com/OpenVPN/openvpn','driver_source':'https://github.com/OpenVPN/tap-windows6'}
 (DEST/'engine.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
 (RELEASE/'FreeVPN-OpenVPN-Windows-provenance.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')

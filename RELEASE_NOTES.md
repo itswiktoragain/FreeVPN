@@ -1,6 +1,6 @@
-# FreeVPN 1.0
+# FreeVPN 1.1
 
-The first public release, by Wiktor Laskowski. The redesigned local HTML interface uses the same accent (#1d6982) and separate networking engine on Linux, Windows and macOS.
+The bundled-engine update, by Wiktor Laskowski. No separate OpenVPN installation is required on supported operating systems. Windows packaging uses the exact official OpenVPN 2.7.9 source release, with its published SHA-256 digest, and tests signed driver provisioning in CI. The redesigned local HTML interface uses the same accent (#1d6982) and separate networking engine on Linux, Windows and macOS.
 
 ## Downloads
 - Windows x64: Setup EXE (recommended), or portable ZIP. The official signed OpenVPN Community engine/TAP-Windows6 MSI is bundled and automatically installed by Setup or on first connection. WebView2 Runtime is still needed if absent. The native WFP firewall is experimental.
@@ -12,4 +12,4 @@ Modern OpenVPN encryption defaults to AEAD/TLS 1.2+, with no automatic downgrade
 
 **Security preview:** No independent audit or real-device validation of the Windows/macOS firewall, DNS, IPv6, keyring, scheduler or VPN connections has been performed. Test on a disposable device before relying on network guards. Windows WFP can leave persistent filters after a crash/reboot; macOS PF can interrupt existing connections and changes DNS while connected. Explicitly disconnect/unlock before upgrading or uninstalling. Follow recovery instructions in README. WireGuard profile import is Linux-only in this release. Volunteer VPN Gate relay operators can inspect unencrypted traffic after it leaves their relay.
 
-Version identifiers: release `v1.0`, Debian package `freevpn`, Windows installer AppId `FreeVPN` (first installer, no previous MSI upgrade GUID), macOS bundle identifier `com.freevpn.desktop`.
+Version identifiers: release `v1.1`, Debian package `freevpn`, Windows installer AppId `FreeVPN` (unchanged from 1.0), macOS bundle identifier `com.freevpn.desktop`.

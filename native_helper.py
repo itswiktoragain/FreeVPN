@@ -16,7 +16,7 @@ ROOT=home(); PRIVATE=ROOT/'private'; STATUS=ROOT/'status.json'; SESSION=PRIVATE/
 
 def cmd(args,timeout=25,check=True,input=None):
     r=subprocess.run([str(x) for x in args],input=input,text=True,capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
-    if check and r.returncode: raise RuntimeError((r.stderr or r.stdout or 'Command failed').strip()[-500:])
+    if check and r.returncode: raise RuntimeError((r.stderr or r.stdout or ('Command failed ('+str(r.returncode)+'): '+str(args[0]))).strip()[-500:])
     return r
 
 def safe_dir():
@@ -91,8 +91,10 @@ def provision_windows():
     script="$s=Get-AuthenticodeSignature -LiteralPath '"+str(msi).replace("'","''")+"'; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'OpenVPN') { exit 1 }"
     cmd([ps,'-NoProfile','-NonInteractive','-Command',script],60)
     installer=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'msiexec.exe'
-    result=cmd([installer,'/i',msi,'ADDLOCAL=ALL','/qn','/norestart'],timeout=300,check=False)
-    if result.returncode not in (0,3010,1641): raise RuntimeError('Bundled OpenVPN setup failed (Windows Installer code '+str(result.returncode)+').')
+    install_log=PRIVATE/'engine-install.log'
+    result=cmd([installer,'/i',msi,'ADDLOCAL=ALL','/qn','/norestart','/L*v',install_log],timeout=300,check=False)
+    if result.returncode not in (0,3010,1641):
+        raise RuntimeError('Bundled OpenVPN setup failed (Windows Installer code '+str(result.returncode)+'). Installer diagnostics: '+str(install_log))
     if not engine_version(exe): raise RuntimeError('Networking engine is not available after installation. Restart Windows and retry FreeVPN.')
     try: tap(str(exe))
     except (RuntimeError,OSError,subprocess.TimeoutExpired) as e:
@@ -318,7 +320,9 @@ def main():
         if len(data)>200000: raise ValueError('Profile too large')
         connect(json.loads(data))
     elif action=='disconnect': disconnect()
-    elif action=='provision' and WIN: provision_windows()
+    elif action=='provision' and WIN:
+        exe=provision_windows(); status('idle',locked=False,engine_ready=True,preview=True)
+        print('FreeVPN engine and TAP adapter ready:',exe)
     else: raise ValueError('Unknown action')
 INITIALIZED=False
 if __name__=='__main__':

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-out="${1:-$(pwd)/freevpn_1.0_amd64.deb}"
+out="${1:-$(pwd)/freevpn_1.1_amd64.deb}"
 engine="${FREEVPN_ENGINE_DIR:-$(pwd)/build/engine-linux}"
 [ -x "$engine/openvpn" ] && [ -s "$engine/depends.txt" ] && [ -s "$engine/architecture.txt" ] || { echo "Stage the Linux VPN engine first: bash packaging/stage-linux-engine.sh" >&2; exit 1; }
 root=$(mktemp -d)

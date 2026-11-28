@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import base64,csv,hashlib,ipaddress,re,socket,ssl,urllib.request,urllib.parse,configparser
-VERSION='1.0'
+VERSION='1.1'
 API='https://www.vpngate.net/api/iphone/'
 HIBP='https://api.pwnedpasswords.com/range/'
 IFACE='freevpn0'

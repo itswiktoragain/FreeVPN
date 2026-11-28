@@ -28,7 +28,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): breach_count(digest,lambda *x:b'Not a valid response')
     def test_version(self):
         from core import VERSION
-        self.assertEqual(VERSION,'1.0')
+        self.assertEqual(VERSION,'1.1')
     def test_pf_rules(self):
         from native_helper import pf_rules
         p=parse_ovpn(RAW,'8.8.8.8'); s=pf_rules(p,'utun20')

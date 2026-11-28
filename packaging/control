@@ -1,5 +1,5 @@
 Package: freevpn
-Version: 1.0
+Version: 1.1
 Architecture: amd64
 Maintainer: Wiktor Laskowski <propalnie15@gmail.com>
 Depends: python3 (>= 3.10), nftables, wireguard-tools, iproute2, iputils-ping, systemd, pkexec | policykit-1, systemd-resolved | resolvconf | openresolv, libsecret-tools, x11-xserver-utils

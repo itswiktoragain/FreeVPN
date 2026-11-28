@@ -1,4 +1,4 @@
-# FreeVPN 1.0
+# FreeVPN 1.1
 
 **Author:** Wiktor Laskowski · propalnie15@gmail.com
 
@@ -6,7 +6,7 @@ Desktop client for Ubuntu 24.04 / Linux Mint 22.x compatible x86-64 Linux, Windo
 
 ## Install
 
-Linux: `sudo apt install ./freevpn_1.0_amd64.deb` (system library dependencies are pulled from configured repositories). The DEB includes its own OpenVPN executable; the distro `openvpn` package is not required. The binary is built for Ubuntu 24.04-compatible x86-64 systems. Launch FreeVPN from the application menu or `freevpn`. Chrome, Edge, Chromium or Brave must be installed. The app attempts to place itself at the bottom right of the primary display (X11); other window managers may override placement. A systemd Linux desktop and an active systemd-resolved service or resolvconf are required. Authentication prompts are issued by the system's polkit agent when connecting or disconnecting. Use a standard non-root desktop account.
+Linux: `sudo apt install ./freevpn_1.1_amd64.deb` (system library dependencies are pulled from configured repositories). The DEB includes its own OpenVPN executable; the distro `openvpn` package is not required. The binary is built for Ubuntu 24.04-compatible x86-64 systems. Launch FreeVPN from the application menu or `freevpn`. Chrome, Edge, Chromium or Brave must be installed. The app attempts to place itself at the bottom right of the primary display (X11); other window managers may override placement. A systemd Linux desktop and an active systemd-resolved service or resolvconf are required. Authentication prompts are issued by the system's polkit agent when connecting or disconnecting. Use a standard non-root desktop account.
 
 ### Windows and macOS (native security previews)
 
@@ -40,4 +40,4 @@ Checks are due every six hours, with retry after errors. Enable optional backgro
 
 ## Release identity
 
-Public release: `v1.0`. Debian package: `freevpn`; Windows installer AppId: `FreeVPN` (no previous MSI UpgradeCode existed); macOS bundle ID: `com.freevpn.desktop`. The workflow keeps the existing `v1.0` Git tag and updates its release assets and notes without moving it. The attached source ZIP and release notes identify the actual build commit. Bundled OpenVPN runtime provenance and corresponding source archives are included as separate release assets. The Windows upstream runtime/driver remains a shared system component and is not removed by FreeVPN uninstallation. Linux/macOS bundled engines are updated by rebuilding FreeVPN; system OpenVPN package updates do not update them.
+Public release: `v1.1`. Debian package: `freevpn`; Windows installer AppId: `FreeVPN` (no previous MSI UpgradeCode existed); macOS bundle ID: `com.freevpn.desktop`. The workflow publishes a distinct `v1.1` release and leaves the older `v1.0` tag and assets untouched. The version changes, but application and installer identities remain the same. The attached source ZIP and release notes identify the actual build commit. Bundled OpenVPN runtime provenance and corresponding source archives are included as separate release assets. The Windows upstream runtime/driver remains a shared system component and is not removed by FreeVPN uninstallation. Linux/macOS bundled engines are updated by rebuilding FreeVPN; system OpenVPN package updates do not update them.
