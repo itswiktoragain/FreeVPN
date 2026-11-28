@@ -4,8 +4,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <fwpmu.h>
-#include <netioapi.h>
 #include <rpc.h>
 #include <cstdio>
 #include <vector>
