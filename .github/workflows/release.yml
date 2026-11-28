@@ -79,6 +79,21 @@ jobs:
           $sig = Get-AuthenticodeSignature $msi
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'OpenVPN') { throw "OpenVPN MSI signature verification failed: $($sig.Status) $($sig.SignerCertificate.Subject)" }
           Write-Host "Verified upstream installer signer: $($sig.SignerCertificate.Subject)"
+      - name: Verify automatic engine provisioning
+        shell: pwsh
+        run: |
+          $helper = Resolve-Path dist/FreeVPN-helper/FreeVPN-helper.exe
+          $test = Start-Process -FilePath $helper -ArgumentList 'provision' -Wait -PassThru
+          if ($test.ExitCode -ne 0) {
+            $status = Join-Path $env:ProgramData 'FreeVPN/status.json'
+            if (Test-Path $status) { Get-Content $status }
+            throw "Bundled engine provisioning failed: $($test.ExitCode)"
+          }
+          $exe = Join-Path $env:ProgramFiles 'OpenVPN/bin/openvpn.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tap = Get-NetAdapter -Name FreeVPN -IncludeHidden -ErrorAction Stop
+          if ($tap.InterfaceDescription -notmatch 'TAP-Windows') { throw 'Dedicated TAP adapter missing' }
       - name: Build stable installer
         shell: pwsh
         run: |

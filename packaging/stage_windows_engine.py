@@ -7,8 +7,13 @@ DEST=Path(sys.argv[1]); RELEASE=Path(sys.argv[2])
 DEST.mkdir(parents=True,exist_ok=True); RELEASE.mkdir(parents=True,exist_ok=True)
 API='https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/o/OpenVPNTechnologies/OpenVPN'
 RAW='https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/o/OpenVPNTechnologies/OpenVPN'
+class SecureRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        if urllib.parse.urlsplit(newurl).scheme!='https': raise RuntimeError('Refusing non-HTTPS redirect')
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+opener=urllib.request.build_opener(SecureRedirect())
 def request(url):
-    return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'FreeVPN-release-builder'}),timeout=120)
+    return opener.open(urllib.request.Request(url,headers={'User-Agent':'FreeVPN-release-builder'}),timeout=120)
 def version_key(v):
     m=re.fullmatch(r'2\.(\d+)\.(\d+)(?:-I(\d+))?',v,re.I)
     return tuple(map(int,(m.group(1),m.group(2),m.group(3) or '0'))) if m and int(m.group(1))>=6 else None
@@ -16,7 +21,10 @@ def download(url,p,expected=None,official=True):
     allowed={'swupdate.openvpn.org','build.openvpn.net','openvpn.net','www.openvpn.net'}
     if official and (urllib.parse.urlsplit(url).scheme!='https' or urllib.parse.urlsplit(url).hostname not in allowed): raise RuntimeError('Unapproved engine download: '+url)
     with request(url) as r:
-        if official and urllib.parse.urlsplit(r.geturl()).hostname not in allowed: raise RuntimeError('Unapproved engine download redirect')
+        if urllib.parse.urlsplit(r.geturl()).scheme!='https': raise RuntimeError('Refusing non-HTTPS engine download')
+        # Official origins can redirect to a CDN. The MSI is additionally verified
+        # against the trusted winget manifest SHA-256 and Authenticode signature.
+        print('Resolved download:',r.geturl())
         with p.open('wb') as f: shutil.copyfileobj(r,f)
     h=hashlib.sha256(p.read_bytes()).hexdigest()
     if expected and h.lower()!=expected.lower(): p.unlink(); raise RuntimeError('Installer SHA-256 mismatch')
