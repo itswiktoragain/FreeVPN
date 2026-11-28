@@ -239,7 +239,7 @@ class State:
         threading.Thread(target=task,daemon=True).start()
     def import_profile(self,raw):
         if self.offline: raise RuntimeError('Profile import is disabled in offline preview')
-        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.2; use a VPN Gate relay.')
+        if not LINUX: raise RuntimeError('WireGuard profile import is Linux-only in 1.3; use a VPN Gate relay.')
         if self.vpn().get('locked') or self.busy: raise RuntimeError('Disconnect before importing a profile')
         raw=resolve_wireguard(raw); parse_wg(raw); self.imported=raw
     def invoke(self,action,request=None):

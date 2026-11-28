@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os,sys,tempfile,unittest,base64,json,threading,urllib.request,urllib.error,hashlib,subprocess
 from pathlib import Path
-from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure,openvpn_attempts,retry_relay_failure,check_exit,parse_exit_trace,windows_routes_match,ROUTE_PROBES
+from core import parse_ovpn,parse_wg,firewall,breach_count,password_digest,resolve_wireguard,parse_feed,openvpn_failure,openvpn_attempts,retry_relay_failure,check_exit,parse_exit_trace,windows_routes_match,ROUTE_PROBES,connection_diagnostic
 RAW='client\nremote vpn.example 443\nproto tcp\ncipher AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n</ca>\nauth-user-pass\nup /tmp/bad\nplugin /tmp/bad.so\n'
 KEY=base64.b64encode(b'a'*32).decode()
 WG=f'[Interface]\nPrivateKey = {KEY}\nAddress = 10.1.1.2/32, fd00::2/128\nDNS = 10.1.1.1\n[Peer]\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 8.8.8.8:51820\n'
@@ -9,7 +9,7 @@ class Tests(unittest.TestCase):
     def test_strict(self):
         p=parse_ovpn(RAW,'8.8.8.8'); s=p['config']; self.assertIn('data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM',s); self.assertNotIn('CBC',s); self.assertNotIn('/tmp/bad',s); self.assertIn('tls-version-min 1.2',s); self.assertIn('remote-cert-tls server',s); self.assertIn('allow-compression no',s)
     def test_compat(self):
-        p=parse_ovpn(RAW,'8.8.8.8',True); self.assertIn('data-ciphers-fallback AES-128-CBC',p['config']); self.assertTrue(p['legacy'])
+        p=parse_ovpn(RAW,'8.8.8.8',True); self.assertIn('data-ciphers-fallback AES-128-CBC',p['config']); self.assertTrue(p['legacy']); self.assertIn('\ndata-ciphers AES-128-CBC\n',p['config']); self.assertNotIn('AES-256-GCM',p['config'])
     def test_vpngate_guest_and_nonnegotiating_aead(self):
         raw=RAW.replace('auth-user-pass\n','')
         s=parse_ovpn(raw,'8.8.8.8')['config']
@@ -73,6 +73,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(openvpn_failure('VERIFY ERROR: certificate has expired').code,'certificate')
         self.assertEqual(openvpn_failure('TLS Error: TLS handshake failed').code,'tls')
         self.assertIsNone(openvpn_failure('TLS: initial untrusted session promoted to trusted'))
+        self.assertEqual(openvpn_failure('Options error: unsupported option').code,'configuration')
+        self.assertEqual(openvpn_failure('Cannot open TUN/TAP dev').code,'adapter')
+        profile=parse_ovpn(RAW,'8.8.8.8',True)
+        d=connection_diagnostic(profile,'routing',RuntimeError('test'),1,2)
+        self.assertEqual((d['failure'],d['cipher'],d['legacy'],d['attempt']),('route','AES-128-CBC',True,1))
+        self.assertNotIn('config',d)
     def test_untrusted_ip(self):
         for ip in ['127.0.0.1','10.0.0.1','192.0.2.1','224.0.0.1','8.8.8.8\nadd rule inet x y accept']:
             with self.assertRaises(ValueError): parse_ovpn(RAW,ip)
@@ -91,7 +97,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): breach_count(digest,lambda *x:b'Not a valid response')
     def test_version(self):
         from core import VERSION
-        self.assertEqual(VERSION,'1.2')
+        self.assertEqual(VERSION,'1.3')
     def test_pf_rules(self):
         from native_helper import pf_rules
         p=parse_ovpn(RAW,'8.8.8.8'); s=pf_rules(p,'utun20')
@@ -131,7 +137,7 @@ class Tests(unittest.TestCase):
     def test_updater_download_checksum(self):
         import updater,io
         from unittest.mock import patch
-        data=b'installer fixture'; tag='v1.3'; name=updater.package_name(tag)
+        data=b'installer fixture'; tag='v1.4'; name=updater.package_name(tag)
         digest=hashlib.sha256(data).hexdigest()
         offer={'tag':tag,'name':name,'size':len(data),'digest':'sha256:'+digest,'preview':True}
         def fetch(url):
@@ -153,7 +159,7 @@ class Tests(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             app.CONFIG=Path(d); s=app.State(offline=True); s.offline=False
-            offer={'tag':'v1.3','name':updater.package_name('v1.3'),'size':20,'digest':'','preview':False}
+            offer={'tag':'v1.4','name':updater.package_name('v1.4'),'size':20,'digest':'','preview':False}
             s.update_offer=offer
             calls=[]; status={'state':'connected','locked':True}
             s.vpn=lambda:dict(status)
@@ -175,7 +181,7 @@ class Tests(unittest.TestCase):
         import app,updater
         with tempfile.TemporaryDirectory() as d:
             app.CONFIG=Path(d); s=app.State(offline=True)
-            s.update_offer={'tag':'v1.3','name':updater.package_name('v1.3'),'size':20,'preview':False}
+            s.update_offer={'tag':'v1.4','name':updater.package_name('v1.4'),'size':20,'preview':False}
             server=app.Server(s); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
             try:
                 headers={'X-FreeVPN':server.token,'Origin':server.origin,'Content-Type':'application/json'}

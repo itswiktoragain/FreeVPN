@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import base64,csv,hashlib,ipaddress,re,socket,ssl,urllib.request,urllib.parse,configparser
-VERSION='1.2'
+VERSION='1.3'
 API='https://www.vpngate.net/api/iphone/'
 HIBP='https://api.pwnedpasswords.com/range/'
 IFACE='freevpn0'
@@ -53,7 +53,10 @@ def parse_ovpn(raw,ip,legacy=False,auth_method=None,modern_cipher=None):
     if legacy:
         if advertised not in allowed: raise ValueError('Unsupported compatibility cipher')
         cipher=advertised
-        if cipher not in ciphers: ciphers.append(cipher)
+        # SoftEther's generated profile selects just the advertised cipher.
+        # Do not advertise a modern NCP list to an older non-negotiating peer.
+        # The user explicitly chose Compatibility; Modern remains AEAD-only.
+        ciphers=[cipher]
     auth=digest
     extra=['cipher '+cipher,'data-ciphers-fallback '+cipher]
     ciphers=':'.join(ciphers)
@@ -104,15 +107,26 @@ def openvpn_failure(log):
     """Classify a relay's actual reply; do not treat all AUTH_FAILED as cipher errors."""
     s=log.lower()
     if any(x in s for x in ('no shared cipher','data channel cipher negotiation failed','failed to negotiate cipher','no common cipher','cipher negotiation failed')):
-        return RelayError('cipher','The relay rejected the encryption policy. Unlock, choose a different relay, or explicitly enable Compatibility for this older server.')
+        return RelayError('cipher','The relay rejected the requested data cipher. Unlock and select another relay.')
     if 'verify error' in s or 'certificate verify failed' in s or 'certificate verification failed' in s:
         return RelayError('certificate','The relay certificate did not pass verification. Unlock and choose another relay. Certificate checks remain enabled.')
     if 'auth_failed' in s:
-        return RelayError('auth','The relay returned AUTH_FAILED. It may reject the guest login, client certificate or requested cipher. Unlock and try another relay, or explicitly choose Compatibility.')
+        return RelayError('auth','The relay returned AUTH_FAILED. It may reject the public guest login, client certificate or requested cipher. Unlock and try another relay.')
+    if any(x in s for x in ('options error:', 'unrecognized option', 'unsupported option')):
+        return RelayError('configuration','OpenVPN rejected a connection option before establishing the tunnel.')
+    if any(x in s for x in ('cannot open tun/tap', 'cannot open tun', 'all tap-windows adapters', 'there are no tap-windows adapters', 'error opening tap', 'cannot ioctl tunsetiff')):
+        return RelayError('adapter','OpenVPN could not open the VPN network adapter. Unlock and check the installed VPN driver.')
     if 'tls error' in s or 'tls handshake failed' in s:
         return RelayError('tls','The relay could not establish a trusted TLS connection. Unlock and try another relay.')
     return None
 
+
+def connection_diagnostic(profile,stage,error,number=0,total=1):
+    """Report only structured diagnostics; never expose keys or credentials."""
+    code=getattr(error,'code','') or ('route' if stage=='routing' else 'dns' if stage=='dns' else 'guard' if stage=='guard' else 'engine')
+    return {'failure':code,'stage':stage,'cipher':profile.get('cipher',''),
+            'auth_method':profile.get('auth_method',''),'legacy':bool(profile.get('legacy')),
+            'attempt':number,'attempts':total}
 
 def parse_exit_trace(raw):
     fields={}

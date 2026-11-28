@@ -3,7 +3,7 @@
 import ctypes, json, os, platform, re, secrets, shutil, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import contextmanager
-from core import openvpn_attempts,openvpn_failure,RelayError,retry_relay_failure,windows_routes_match,ROUTE_PROBES
+from core import openvpn_attempts,openvpn_failure,RelayError,retry_relay_failure,windows_routes_match,ROUTE_PROBES,connection_diagnostic
 WIN=platform.system()=='Windows'; MAC=platform.system()=='Darwin'; BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
 ANCHOR='com.apple/000-freevpn'; TAP='FreeVPN'; EXPECTED_FILTERS=14
 WINDOWS_MSI_SHA256='d050efadc6cabc4e304eb810dd7fedfc54b859d34730ab9cdcb22d61eb86ab7a'
@@ -335,13 +335,14 @@ def connect(req):
     with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
     s=dict(exe=exe,iface=iface,country=str(req.get('country','Relay'))[:80],endpoint=profile['ip'],mgmt_port=port,mgmt_secret=secrets.token_hex(24)); save(s)
     status('connecting',locked=False,country=s['country'],endpoint=s['endpoint'],preview=True)
-    guard=False
+    guard=False; stage='guard'; number=0
     try:
         if WIN:
             cmd([guard_bin(),'lock',profile['ip'],profile['port'],profile['proto'],iface,exe]); guard=True
             if wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Incomplete WFP guard')
         else:
             guard=True; pf_lock(profile,s)
+        stage='handshake'
         for number,profile in enumerate(attempts,1):
             status('connecting',locked=True,country=s['country'],endpoint=s['endpoint'],preview=True,attempt=number,attempts=len(attempts),cipher=profile['cipher'],auth_method=profile['auth_method'])
             conf=profile['config'].replace('dev freevpn0','dev tun' if WIN else 'dev '+iface).replace('auth-user-pass /run/freevpn/credentials','auth-user-pass "'+str(PRIVATE/'credentials').replace('\\','/')+'"')
@@ -392,11 +393,12 @@ def connect(req):
                 if MAC and 'block drop quick all' not in cmd(['/sbin/pfctl','-a',ANCHOR,'-sr']).stdout: raise RuntimeError('PF guard changed during retry')
                 s.pop('pid',None); save(s); (PRIVATE/'pid').unlink(missing_ok=True)
                 time.sleep(.5)
+        stage='routing'
         if MAC:
             for address in ROUTE_PROBES:
                 route=cmd(['/sbin/route','-n','get',address]).stdout
                 if not re.search(r'interface:\s*'+re.escape(iface)+r'\s*$',route,re.M): raise RuntimeError('Full-tunnel route not found for '+address)
-            pf_set(profile,iface); dns_mac(s)
+            pf_set(profile,iface); stage='dns'; dns_mac(s)
         else:
             if not windows_routes_match(iface) or wfp_status()!=EXPECTED_FILTERS: raise RuntimeError('Full-tunnel route or WFP guard missing')
         m=re.findall(r"Data Channel: cipher '([^']+)'",log)
@@ -411,7 +413,7 @@ def connect(req):
         if not guard:
             for p in PRIVATE.iterdir():
                 if p.is_file(): p.unlink()
-        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],failure=getattr(e,'code',''),country=s['country'],endpoint=s['endpoint'],legacy=profile['legacy'],attempt=number if 'number' in locals() else 0,attempts=len(attempts),preview=True); raise
+        status('locked' if guard else 'idle',locked=guard,error=str(e)[:500],country=s['country'],endpoint=s['endpoint'],preview=True,**connection_diagnostic(profile,stage,e,number,len(attempts))); raise
 
 def disconnect():
     s=load(); status('disconnecting',locked=True,preview=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration test: isolated local OpenVPN peer, real TLS/AEAD, guest and cert auth.
+"""Integration test: isolated local OpenVPN peer, real TLS/AEAD and CBC, guest and cert auth.
 This is not a VPN Gate or Windows firewall test. Run inside a private network namespace.
 """
 import os,re,socket,subprocess,sys,tempfile,time
@@ -38,34 +38,38 @@ with tempfile.TemporaryDirectory(prefix='freevpn-handshake-') as d:
     (root/'credentials').write_text('vpn\nvpn\n')
     (root/'credentials').chmod(0o600)
     def inline(name,file): return '<'+name+'>\n'+(root/file).read_text()+'</'+name+'>\n'
-    for number,method in enumerate(('certificate','guest')):
+    for number,(method,legacy) in enumerate((('certificate',False),('guest',False),('certificate',True),('guest',True))):
+        mode='compatibility' if legacy else 'modern'
+        cipher='AES-128-CBC' if legacy else 'AES-128-GCM:AES-256-GCM'
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s: s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
-        server_config='local 127.0.0.1\nport '+str(port)+'\nproto udp4\ndev fvtestserver\ndev-type tun\nserver 10.77.0.0 255.255.255.0\nca ca.crt\ncert server.crt\nkey server.key\ndh none\nkeepalive 5 20\ndata-ciphers AES-128-GCM:AES-256-GCM\nallow-compression no\ntls-version-min 1.2\nverb 3\n'
+        server_config='local 127.0.0.1\nport '+str(port)+'\nproto udp4\ndev fvtestserver\ndev-type tun\nserver 10.77.0.0 255.255.255.0\nca ca.crt\ncert server.crt\nkey server.key\ndh none\nkeepalive 5 20\ndata-ciphers '+cipher+'\ndisable-dco\nallow-compression no\ntls-version-min 1.2\nverb 3\n'
+        if legacy: server_config+='cipher AES-128-CBC\ndata-ciphers-fallback AES-128-CBC\nauth SHA1\n'
         if method=='guest': server_config+='verify-client-cert none\nscript-security 2\nauth-user-pass-verify '+str(root/'auth.sh')+' via-file\n'
         else: server_config+='verify-client-cert require\n'
         (root/'server.conf').write_text(server_config)
-        slog=root/('server-'+method+'.log')
+        slog=root/('server-'+method+'-'+mode+'.log')
         server=subprocess.Popen([str(engine),'--config','server.conf','--log',str(slog)])
         try:
             wait_log(server,slog,'Initialization Sequence Completed')
             raw='client\nremote 8.8.8.8 '+str(port)+'\nproto udp\ncipher AES-128-CBC\nauth SHA1\n'+inline('ca','ca.crt')
             if method=='certificate': raw+=inline('cert','client.crt')+inline('key','client.key')
             else: raw+='auth-user-pass\n'
-            profile=parse_ovpn(raw,'8.8.8.8')
+            profile=parse_ovpn(raw,'8.8.8.8',legacy)
             assert profile['auth_method']==method,profile['auth_method']
             # Production profiles refuse private endpoints. The test alone redirects
             # to loopback inside an isolated network namespace.
             config=profile['config'].replace('remote 8.8.8.8 ','remote 127.0.0.1 ').replace('dev freevpn0','dev fvtestclient').replace('redirect-gateway def1\n','').replace('/run/freevpn/credentials',str(root/'credentials'))
             (root/'client.conf').write_text(config)
-            clog=root/('client-'+method+'.log')
+            clog=root/('client-'+method+'-'+mode+'.log')
             client=subprocess.Popen([str(engine),'--config','client.conf','--log',str(clog)])
             try:
                 try: log=wait_log(client,clog,'Initialization Sequence Completed')
                 except Exception:
                     print('Server diagnostics:\n'+slog.read_text(errors='replace')[-6000:],flush=True); raise
                 assert openvpn_failure(log) is None,log
-                assert re.search(r"Data Channel: cipher 'AES-(?:128|256)-GCM'",log),log
-                print('Real OpenVPN '+method+' TLS/AEAD handshake passed',flush=True)
+                expected=r"Data Channel: cipher 'AES-128-CBC'" if legacy else r"Data Channel: cipher 'AES-(?:128|256)-GCM'"
+                assert re.search(expected,log),log
+                print('Real OpenVPN '+method+' '+mode+' handshake passed',flush=True)
             finally: stop(client)
         finally: stop(server)
 print('Isolated local OpenVPN integration tests passed.')

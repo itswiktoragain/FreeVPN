@@ -2,7 +2,7 @@
 """Root-owned, narrow privileged engine. Only validated profiles accepted on stdin."""
 import fcntl,json,os,re,subprocess,sys,time,tempfile
 from pathlib import Path
-from core import openvpn_attempts,parse_wg,firewall,IFACE,openvpn_failure,RelayError,retry_relay_failure,ROUTE_PROBES
+from core import openvpn_attempts,parse_wg,firewall,IFACE,openvpn_failure,RelayError,retry_relay_failure,ROUTE_PROBES,connection_diagnostic
 RUN=Path('/run/freevpn'); STATUS=Path('/run/freevpn-status.json'); TABLE='freevpn_guard'; UNIT='freevpn-openvpn.service'; HEALTH='freevpn-health.service'
 os.environ.clear(); os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin',LANG='C',LC_ALL='C')
 def run(args,timeout=25,data=None,check=True):
@@ -64,6 +64,7 @@ def connect(req):
     try: run(['nft','-f','-'],data=firewall(profile))
     except Exception:
         status('locked' if has_guard() else 'idle',locked=has_guard()); raise
+    stage='handshake'; number=0
     try:
         if profile['kind']=='wireguard':
             conf=RUN/(IFACE+'.conf'); write(conf,profile['config']); run(['wg-quick','up',str(conf)],timeout=40)
@@ -106,11 +107,13 @@ def connect(req):
                         if not state or state=='not-found': break
                         time.sleep(.2)
                     else: raise RuntimeError('Previous VPN service has not been collected; guard remains locked')
+        stage='routing'
         if not Path('/sys/class/net/'+IFACE).exists(): raise RuntimeError('Expected tunnel interface not found')
         for address in ROUTE_PROBES:
             route=run(['ip','-4','route','get',address]).stdout
             if not re.search(r'\bdev '+IFACE+r'\b',route): raise RuntimeError('Full-tunnel IPv4 route missing for '+address)
-        dns_up()
+        stage='dns'; dns_up()
+        stage='guard'
         if not has_guard(): raise RuntimeError('Firewall no longer installed')
         negotiated='ChaCha20-Poly1305' if profile['kind']=='wireguard' else 'AEAD (modern only)' if not profile['legacy'] else 'Compatibility policy'
         if profile['kind']=='openvpn':
@@ -121,7 +124,7 @@ def connect(req):
     except Exception as e:
         try: stop_tunnel()
         except Exception: pass
-        status('locked',locked=True,error=str(e)[:500],failure=getattr(e,'code',''),country=country,endpoint=profile['ip'],legacy=profile['legacy'],attempt=number if 'number' in locals() else 0,attempts=len(attempts) if 'attempts' in locals() else 1); raise
+        status('locked',locked=True,error=str(e)[:500],country=country,endpoint=profile['ip'],**connection_diagnostic(profile,stage,e,number,len(attempts) if 'attempts' in locals() else 1)); raise
 
 def disconnect():
     status('disconnecting',locked=has_guard())
